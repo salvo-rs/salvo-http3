@@ -1,123 +1,78 @@
 name: CI
+
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
 
-env:
-  RUST_BACKTRACE: 1
-  toolchain_style: stable
-  toolchain_msrv: 1.89.0
-  toolchain_doc: stable
-  toolchain_lint: stable
+permissions:
+  contents: read
 
 jobs:
-  ci-pass:
-    name: CI is green
-    runs-on: ubuntu-latest
-    needs:
-      - style
-      - lint
-      - msrv
-      - test
-      - doc
-    steps:
-      - run: exit 0
-
   style:
-    name: Check Style
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust ${{ env.toolchain_style }}
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: ${{ env.toolchain_style }}
-          override: true
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo fmt --all -- --check
-        uses: actions-rs/cargo@v1
-        with:
-          command: fmt
-          args: --all -- --check
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust ${{ env.toolchain_lint }}
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: ${{ env.toolchain_lint }}
-          override: true
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy
-        uses: actions-rs/cargo@v1
-        with:
-          command: clippy
-
-  msrv:
-    name: Check MSRV
-    needs: [style]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust ${{ env.toolchain_msrv }}
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: ${{ env.toolchain_msrv }}
-          override: true
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo check -p salvo-http3
-        uses: actions-rs/cargo@v1
-        with:
-          command: check
-          args: -p salvo-http3
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: cargo +nightly fmt --all -- --check
 
   test:
-    name: Test ${{ matrix.toolchain }} ${{ matrix.os }}
-    needs: [style]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        toolchain: [stable, beta]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust ${{ matrix.toolchain }}
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: ${{ matrix.toolchain }}
-          override: true
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-      - name: Test the Quinn adapter
-        run: cargo test --features quinn
-
-  doc:
-    name: Build docs
-    needs: [test]
+        rust: ['1.95.0', stable, beta]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust ${{ env.toolchain_doc }}
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - run: cargo +${{ matrix.rust }} test
+      - run: cargo +${{ matrix.rust }} test --all-features
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --all-targets --all-features -- -D warnings
+      - run: cargo +stable rustdoc --all-features -- -D warnings
+
+  ci-pass:
+    name: CI is green
+    needs: [style, test, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.style.result }}" = success && test "${{ needs.test.result }}" = success && test "${{ needs.lint.result }}" = success
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: ci-pass
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          profile: minimal
-          toolchain: ${{ env.toolchain_doc }}
-          override: true
-      - uses: Swatinem/rust-cache@v2
-      - name: Check salvo-http3 documentation
-        run: cargo rustdoc --all-features -- -D rustdoc::broken_intra_doc_links
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release commit and version
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - run: cargo generate-lockfile
+      - run: cargo publish --locked --dry-run
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

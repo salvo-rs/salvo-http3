@@ -1,24 +1,25 @@
 [package]
 name = "salvo-http3"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 documentation = "https://docs.rs/salvo-http3"
 repository = "https://github.com/salvo-rs/salvo-http3"
 readme = "README.md"
-description = "Http3 for salvo web framework"
+description = "HTTP/3 and WebTransport server support for Salvo"
 keywords = ["http3", "quic", "webtransport"]
 categories = ["network-programming", "web-programming"]
 license = "Apache-2.0"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 quinn = ["dep:h3-quinn"]
 
 [dependencies]
-bytes = "1"
-h3 = {version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"]}
-h3-datagram = { version = "0.0.2" }
-h3-quinn = { version = "0.0.10", features = ["datagram"], optional = true}
-http = "1"
+bytes = "1.12.2"
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-datagram = "0.0.3"
+h3-quinn = { version = "0.0.12", features = ["datagram"], optional = true }
+http = "1.6.0"

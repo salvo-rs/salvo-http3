@@ -1,7 +1,9 @@
-use super::*;
+use std::task::Waker;
+
 use bytes::Bytes;
 use h3::quic::{ConnectionErrorIncoming, StreamErrorIncoming, StreamId};
-use std::task::Waker;
+
+use super::*;
 
 #[test]
 fn only_webtransport_connect_requests_pass_validation() {

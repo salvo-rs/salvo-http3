@@ -1,37 +1,25 @@
 //! Provides the server side WebTransport session
 
-use std::{
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use bytes::Buf;
-use h3::{
-    ConnectionState, SharedState,
-    error::{
-        Code, ConnectionError, StreamError, connection_error_creators::CloseStream,
-        internal_error::InternalConnectionError,
-    },
-    frame::FrameStream,
-    proto::frame::Frame,
-    quic::{self, OpenStreams, WriteBuf},
-    server::{Connection, RequestStream},
-};
-use h3::{
-    quic::SendStreamUnframed,
-    stream::{BidiStreamHeader, BufRecvStream, UniStreamHeader},
-};
-use h3_datagram::{
-    datagram_handler::{DatagramReader, DatagramSender, HandleDatagramsExt},
-    quic_traits,
-};
-use http::{Request, Response, StatusCode};
-use std::future::{Future, poll_fn};
-
+use h3::error::connection_error_creators::CloseStream;
+use h3::error::internal_error::InternalConnectionError;
+use h3::error::{Code, ConnectionError, StreamError};
 use h3::ext::Protocol;
+use h3::frame::FrameStream;
+use h3::proto::frame::Frame;
+use h3::quic::{self, OpenStreams, SendStreamUnframed, WriteBuf};
+use h3::server::{Connection, RequestStream};
+use h3::stream::{BidiStreamHeader, BufRecvStream, UniStreamHeader};
 use h3::webtransport::SessionId;
-use http::Method;
+use h3::{ConnectionState, SharedState};
+use h3_datagram::datagram_handler::{DatagramReader, DatagramSender, HandleDatagramsExt};
+use h3_datagram::quic_traits;
+use http::{Method, Request, Response, StatusCode};
 
 use super::stream::{BidiStream, RecvStream, SendStream};
 
@@ -98,7 +86,8 @@ where
     opener: Mutex<C::OpenStreams>,
     /// Shared State
     ///
-    /// Shared state is already in incoming.conn, but with this it is not necessary to lock the mutex
+    /// Shared state is already in incoming.conn, but with this it is not necessary to lock the
+    /// mutex
     shared: Arc<SharedState>,
 }
 

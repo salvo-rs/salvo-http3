@@ -1,4 +1,4 @@
-//! Provides the client and server support for WebTransport sessions.
+//! Provides server support for WebTransport sessions.
 //!
 //! # Relevant Links
 //! WebTransport: <https://www.w3.org/TR/webtransport/#biblio-web-transport-http3>
@@ -7,7 +7,7 @@
 
 /// Server side WebTransport session support
 pub mod server;
-/// Webtransport stream types
+/// WebTransport stream types
 pub mod stream;
 
 pub use h3::webtransport::SessionId;
