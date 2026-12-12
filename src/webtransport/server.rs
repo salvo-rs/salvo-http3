@@ -306,10 +306,8 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
 
             let stream = match stream {
                 Ok(Some(s)) => FrameStream::new(BufRecvStream::new(s)),
-                Ok(None) => {
-                    // FIXME: is proper HTTP GoAway shutdown required?
-                    return Ok(None);
-                }
+                Ok(None) => return Ok(None),
+                Err(err) if err.is_h3_no_error() => return Ok(None),
                 Err(err) => return Err(StreamError::ConnectionError(err)),
             };
 
@@ -371,7 +369,13 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut conn = self.conn.lock().unwrap();
-        conn.inner.poll_accept_recv(cx)?;
+        if let Err(err) = conn.inner.poll_accept_recv(cx) {
+            return if err.is_h3_no_error() {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Ready(Err(err))
+            };
+        }
 
         // Get the currently available streams
         let streams = conn.inner.accepted_streams_mut();
@@ -384,98 +388,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::task::Waker;
-
-    #[test]
-    fn only_webtransport_connect_requests_pass_validation() {
-        let wt = &Protocol::WEB_TRANSPORT;
-        assert!(ConnectRequest::new(&Method::CONNECT, Some(wt)).is_ok());
-        assert!(ConnectRequest::new(&Method::GET, Some(wt)).is_err());
-        assert!(ConnectRequest::new(&Method::CONNECT, None).is_err());
-        assert!(ConnectRequest::new(&Method::CONNECT, Some(&Protocol::CONNECT_UDP)).is_err());
-    }
-
-    #[test]
-    fn all_server_capabilities_are_required_before_acceptance() {
-        for bits in 0..8 {
-            let mut sent = Vec::new();
-            let result = {
-                let attempt = send_acceptance(
-                    bits & 1 != 0,
-                    bits & 2 != 0,
-                    bits & 4 != 0,
-                    async |response| {
-                        sent.push(response);
-                        Ok(())
-                    },
-                );
-                std::pin::pin!(attempt).poll(&mut Context::from_waker(Waker::noop()))
-            };
-            if bits == 7 {
-                assert!(matches!(result, Poll::Ready(Ok(()))));
-                assert_eq!(sent.len(), 1);
-                assert_eq!(sent[0].status(), StatusCode::OK);
-                assert_eq!(sent[0].headers()["sec-webtransport-http3-draft"], "draft02");
-            } else {
-                assert!(matches!(result, Poll::Ready(Err(_))));
-                assert!(sent.is_empty());
-            }
-        }
-    }
-
-    fn headers() -> [WriteBuf<&'static [u8]>; 2] {
-        let id = SessionId::try_from(68).unwrap();
-        [
-            BidiStreamHeader::WebTransportBidi(id).into(),
-            UniStreamHeader::WebTransportUni(id).into(),
-        ]
-    }
-
-    #[test]
-    fn partial_writes_and_backpressure_do_not_duplicate_headers() {
-        for (header, mut original) in headers().into_iter().zip(headers()) {
-            let expected = original.copy_to_bytes(original.remaining());
-            let mut written = Vec::new();
-            let mut pending = false;
-            {
-                let mut write = std::pin::pin!(write_header(header, |cx, buf| {
-                    pending = !pending;
-                    if pending {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    } else {
-                        written.push(buf.get_u8());
-                        Poll::Ready(Ok(1))
-                    }
-                }));
-                let mut cx = Context::from_waker(Waker::noop());
-                for _ in 0..expected.len() {
-                    assert!(write.as_mut().poll(&mut cx).is_pending());
-                }
-                assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-            }
-            assert_eq!(written, expected);
-        }
-    }
-
-    #[test]
-    fn failed_or_stalled_writes_return_errors() {
-        let mut cx = Context::from_waker(Waker::noop());
-        for header in headers() {
-            let write = write_header(header, |_, _| Poll::Ready(Ok(0)));
-            assert!(matches!(
-                std::pin::pin!(write).poll(&mut cx),
-                Poll::Ready(Err(_))
-            ));
-        }
-        for header in headers() {
-            let write = write_header(header, |_, _| Poll::Ready(Err(StreamError::RemoteClosing)));
-            assert!(matches!(
-                std::pin::pin!(write).poll(&mut cx),
-                Poll::Ready(Err(StreamError::RemoteClosing))
-            ));
-        }
-    }
-}
+mod tests;
