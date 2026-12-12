@@ -7,7 +7,6 @@ use std::{
 };
 
 use bytes::Buf;
-use futures_util::{Future, future::poll_fn, ready};
 use h3::{
     ConnectionState, SharedState,
     error::{
@@ -28,11 +27,57 @@ use h3_datagram::{
     quic_traits,
 };
 use http::{Request, Response, StatusCode};
+use std::future::{Future, poll_fn};
 
+use h3::ext::Protocol;
 use h3::webtransport::SessionId;
-use pin_project_lite::pin_project;
+use http::Method;
 
 use super::stream::{BidiStream, RecvStream, SendStream};
+
+/// A checked WebTransport CONNECT request. Construct it before giving up
+/// ownership of the connection and request stream.
+#[derive(Debug)]
+pub struct ConnectRequest(());
+
+impl ConnectRequest {
+    /// Check the method and the HTTP/3 extended CONNECT protocol.
+    pub fn new(method: &Method, protocol: Option<&Protocol>) -> Result<Self, StreamError> {
+        if !Self::matches(method, protocol) {
+            return Err(StreamError::StreamError {
+                code: Code::H3_MESSAGE_ERROR,
+                reason: "expected a WebTransport CONNECT request".into(),
+            });
+        }
+        Ok(Self(()))
+    }
+
+    fn matches(method: &Method, protocol: Option<&Protocol>) -> bool {
+        method == Method::CONNECT && protocol == Some(&Protocol::WEB_TRANSPORT)
+    }
+}
+
+async fn send_acceptance(
+    webtransport: bool,
+    datagrams: bool,
+    extended_connect: bool,
+    send: impl AsyncFnOnce(Response<()>) -> Result<(), StreamError>,
+) -> Result<(), StreamError> {
+    if !(webtransport && datagrams && extended_connect) {
+        return Err(StreamError::StreamError {
+            code: Code::H3_INTERNAL_ERROR,
+            reason: "server must enable WebTransport, datagrams and extended CONNECT".into(),
+        });
+    }
+    send(
+        Response::builder()
+            .header("sec-webtransport-http3-draft", "draft02")
+            .status(StatusCode::OK)
+            .body(())
+            .expect("static WebTransport response"),
+    )
+    .await
+}
 
 /// WebTransport session driver.
 ///
@@ -48,12 +93,12 @@ where
     // See: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-2-3
     session_id: SessionId,
     /// The underlying HTTP/3 connection
-    server_conn: Mutex<Connection<C, B>>,
+    incoming: IncomingStreams<C, B>,
     connect_stream: RequestStream<C::BidiStream, B>,
     opener: Mutex<C::OpenStreams>,
     /// Shared State
     ///
-    /// Shared state is already in server_conn, but with this it is not necessary to lock the mutex
+    /// Shared state is already in incoming.conn, but with this it is not necessary to lock the mutex
     shared: Arc<SharedState>,
 }
 
@@ -78,18 +123,19 @@ where
     #[allow(clippy::type_complexity)]
     pub fn split(self) -> (Mutex<Connection<C, B>>, RequestStream<C::BidiStream, B>) {
         let WebTransportSession {
-            server_conn,
+            incoming,
             connect_stream,
             ..
         } = self;
 
-        (server_conn, connect_stream)
+        (incoming.conn, connect_stream)
     }
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
     ///
-    /// TODO: is the API or the user responsible for validating the CONNECT request?
+    /// Validate the incoming request with [ConnectRequest::new] before calling.
     pub async fn accept(
+        _request: ConnectRequest,
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
     ) -> Result<Self, StreamError> {
@@ -116,33 +162,14 @@ where
             ));
         }
 
-        // The peer is responsible for validating our side of the webtransport support.
-        //
-        // However, it is still advantageous to show a log on the server as (attempting) to
-        // establish a WebTransportSession without the proper h3 config is usually a mistake.
-        if !conn.inner.config.settings.enable_webtransport() {
-            tracing::warn!("Server does not support webtransport");
-        }
-
-        if !conn.inner.config.settings.enable_datagram() {
-            tracing::warn!("Server does not support datagrams");
-        }
-
-        if !conn.inner.config.settings.enable_extended_connect() {
-            tracing::warn!("Server does not support CONNECT");
-        }
-
-        // Respond to the CONNECT request.
-
-        //= https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-3.3
-        let response = Response::builder()
-            // This is the only header that chrome cares about.
-            .header("sec-webtransport-http3-draft", "draft02")
-            .status(StatusCode::OK)
-            .body(())
-            .unwrap();
-
-        stream.send_response(response).await?;
+        let local = conn.inner.config.settings;
+        send_acceptance(
+            local.enable_webtransport(),
+            local.enable_datagram(),
+            local.enable_extended_connect(),
+            async |response| stream.send_response(response).await,
+        )
+        .await?;
 
         let session_id = stream.send_id().into();
         let conn_inner = &mut conn.inner.conn;
@@ -151,7 +178,9 @@ where
         Ok(Self {
             session_id,
             opener,
-            server_conn: Mutex::new(conn),
+            incoming: IncomingStreams {
+                conn: Mutex::new(conn),
+            },
             connect_stream: stream,
             shared,
         })
@@ -159,89 +188,61 @@ where
 
     /// Receive a datagram from the client
     pub fn datagram_reader(&self) -> DatagramReader<C::RecvDatagramHandler> {
-        self.server_conn.lock().unwrap().get_datagram_reader()
+        self.incoming.conn.lock().unwrap().get_datagram_reader()
     }
 
     /// Sends a datagram
     ///
     /// TODO: maybe make async. `quinn` does not require an async send
     pub fn datagram_sender(&self) -> DatagramSender<C::SendDatagramHandler, B> {
-        self.server_conn
+        self.incoming
+            .conn
             .lock()
             .unwrap()
             .get_datagram_sender(self.connect_stream.send_id())
     }
 
-    /// Accept an incoming unidirectional stream from the client, it reads the stream until EOF.
-    pub fn accept_uni(&self) -> AcceptUni<'_, C, B> {
-        AcceptUni {
-            conn: &self.server_conn,
-        }
+    /// Access incoming streams and HTTP requests at the connection level.
+    pub fn incoming(&self) -> &IncomingStreams<C, B> {
+        &self.incoming
     }
 
-    /// Accepts an incoming bidirectional stream or request
-    pub async fn accept_bi(&self) -> Result<Option<AcceptedBi<C, B>>, StreamError> {
-        let stream = poll_fn(|cx| {
-            let mut conn = self.server_conn.lock().unwrap();
-            conn.poll_accept_request_stream(cx)
+    /// Open a bidirectional stream belonging to this session.
+    pub async fn open_bi(&self) -> Result<BidiStream<C::BidiStream, B>, StreamError>
+    where
+        C::BidiStream: SendStreamUnframed<B>,
+    {
+        let opened = poll_fn(|cx| self.opener.lock().unwrap().poll_open_bidi(cx))
+            .await
+            .map_err(|err| self.handle_quic_stream_error(err))?;
+        let mut stream = BufRecvStream::new(opened);
+        let header = BidiStreamHeader::WebTransportBidi(self.session_id).into();
+        write_header(header, |cx, buf| {
+            stream
+                .poll_send(cx, buf)
+                .map_err(|err| self.handle_quic_stream_error(err))
         })
-        .await;
-
-        let stream = match stream {
-            Ok(Some(s)) => FrameStream::new(BufRecvStream::new(s)),
-            Ok(None) => {
-                // FIXME: is proper HTTP GoAway shutdown required?
-                return Ok(None);
-            }
-            Err(err) => return Err(StreamError::ConnectionError(err)),
-        };
-
-        let mut resolver = { self.server_conn.lock().unwrap().create_resolver(stream) };
-        // Read the first frame.
-        //
-        // This will determine if it is a webtransport bi-stream or a request stream
-        let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
-
-        match frame {
-            Ok(None) => Ok(None),
-            Ok(Some(Frame::WebTransportStream(session_id))) => {
-                // Take the stream out of the framed reader and split it in half like Paul Allen
-                let stream = resolver.frame_stream.into_inner();
-                Ok(Some(AcceptedBi::BidiStream(
-                    session_id,
-                    BidiStream::new(stream),
-                )))
-            }
-            // Make the underlying HTTP/3 connection handle the rest
-            frame => {
-                let (req, resp) = resolver.accept_with_frame(frame)?.resolve().await?;
-                Ok(Some(AcceptedBi::Request(Box::new(req), resp)))
-            }
-        }
+        .await?;
+        Ok(stream)
     }
 
-    /// Open a new bidirectional stream
-    pub fn open_bi(&self, session_id: SessionId) -> OpenBi<'_, C, B> {
-        OpenBi {
-            opener: &self.opener,
-            stream: None,
-            session_id,
-            stream_handler: WTransportStreamHandler {
-                shared: self.shared.clone(),
-            },
-        }
-    }
-
-    /// Open a new unidirectional stream
-    pub fn open_uni(&self, session_id: SessionId) -> OpenUni<'_, C, B> {
-        OpenUni {
-            opener: &self.opener,
-            stream: None,
-            session_id,
-            stream_handler: WTransportStreamHandler {
-                shared: self.shared.clone(),
-            },
-        }
+    /// Open a unidirectional stream belonging to this session.
+    pub async fn open_uni(&self) -> Result<SendStream<C::SendStream, B>, StreamError>
+    where
+        C::SendStream: SendStreamUnframed<B>,
+    {
+        let opened = poll_fn(|cx| self.opener.lock().unwrap().poll_open_send(cx))
+            .await
+            .map_err(|err| self.handle_quic_stream_error(err))?;
+        let mut stream = BufRecvStream::new(opened);
+        let header = UniStreamHeader::WebTransportUni(self.session_id).into();
+        write_header(header, |cx, buf| {
+            stream
+                .poll_send(cx, buf)
+                .map_err(|err| self.handle_quic_stream_error(err))
+        })
+        .await?;
+        Ok(stream)
     }
 
     /// Returns the session id
@@ -250,117 +251,90 @@ where
     }
 }
 
-/// Streams are opened, but the initial webtransport header has not been sent
-type PendingStreams<C, B> = (
-    BidiStream<<C as quic::OpenStreams<B>>::BidiStream, B>,
-    WriteBuf<&'static [u8]>,
-);
-
-/// Streams are opened, but the initial webtransport header has not been sent
-type PendingUniStreams<C, B> = (
-    SendStream<<C as quic::OpenStreams<B>>::SendStream, B>,
-    WriteBuf<&'static [u8]>,
-);
-
-pin_project! {
-    /// Future for opening a bidi stream
-    pub struct OpenBi<'a, C:quic::Connection<B>, B:Buf> {
-        opener: &'a Mutex<C::OpenStreams>,
-        stream: Option<PendingStreams<C,B>>,
-        session_id: SessionId,
-        stream_handler: WTransportStreamHandler,
-    }
-}
-
-struct WTransportStreamHandler {
-    shared: Arc<SharedState>,
-}
-
-impl ConnectionState for WTransportStreamHandler {
-    fn shared_state(&self) -> &SharedState {
-        &self.shared
-    }
-}
-
-impl CloseStream for WTransportStreamHandler {}
-
-impl<'a, B, C> Future for OpenBi<'a, C, B>
+impl<C, B> CloseStream for WebTransportSession<C, B>
 where
-    C: quic::Connection<B>,
+    Connection<C, B>: HandleDatagramsExt<C, B>,
+    C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
     B: Buf,
-    C::BidiStream: SendStreamUnframed<B>,
 {
-    type Output = Result<BidiStream<C::BidiStream, B>, StreamError>;
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut p = self.project();
-        loop {
-            match &mut p.stream {
-                Some((stream, buf)) => {
-                    while buf.has_remaining() {
-                        ready!(stream.poll_send(cx, buf))
-                            .map_err(|err| p.stream_handler.handle_quic_stream_error(err))?;
-                    }
-
-                    let (stream, _) = p.stream.take().unwrap();
-                    return Poll::Ready(Ok(stream));
-                }
-                None => {
-                    let mut opener = (*p.opener).lock().unwrap();
-                    // Open the stream first
-                    let res = ready!(opener.poll_open_bidi(cx))
-                        .map_err(|err| p.stream_handler.handle_quic_stream_error(err))?;
-                    let stream = BidiStream::new(BufRecvStream::new(res));
-
-                    let buf = WriteBuf::from(BidiStreamHeader::WebTransportBidi(*p.session_id));
-                    *p.stream = Some((stream, buf));
-                }
-            }
+async fn write_header(
+    mut header: WriteBuf<&'static [u8]>,
+    mut send: impl FnMut(
+        &mut Context<'_>,
+        &mut WriteBuf<&'static [u8]>,
+    ) -> Poll<Result<usize, StreamError>>,
+) -> Result<(), StreamError> {
+    while header.has_remaining() {
+        let previous = header.remaining();
+        poll_fn(|cx| send(cx, &mut header)).await?;
+        if header.remaining() == previous {
+            return Err(StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: "WebTransport stream made no progress writing its header".into(),
+            });
         }
     }
+    Ok(())
 }
 
-pin_project! {
-    /// Opens a unidirectional stream
-    pub struct OpenUni<'a, C: quic::Connection<B>, B:Buf> {
-        opener: &'a Mutex<C::OpenStreams>,
-        stream: Option<PendingUniStreams<C, B>>,
-        // Future for opening a uni stream
-        session_id: SessionId,
-        stream_handler: WTransportStreamHandler
+/// Connection-level dispatcher for a single WebTransport session.
+/// Additional WebTransport CONNECT requests receive HTTP 429. Ordinary
+/// requests are delivered to the caller along with labelled streams.
+pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
+    conn: Mutex<Connection<C, B>>,
+}
+
+impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
+    /// Accept an incoming unidirectional stream from the client.
+    pub fn accept_uni(&self) -> AcceptUni<'_, C, B> {
+        AcceptUni { conn: &self.conn }
     }
-}
 
-impl<'a, C, B> Future for OpenUni<'a, C, B>
-where
-    C: quic::Connection<B>,
-    B: Buf,
-    C::SendStream: SendStreamUnframed<B>,
-{
-    type Output = Result<SendStream<C::SendStream, B>, StreamError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut p = self.project();
+    /// Accepts an incoming bidirectional stream or request.
+    ///
+    /// Only connection shutdown yields `Ok(None)`. A stream ending before its
+    /// first frame is reset and reported as `H3_REQUEST_INCOMPLETE` by h3.
+    pub async fn accept_bi(&self) -> Result<Option<AcceptedBi<C, B>>, StreamError> {
         loop {
-            match &mut p.stream {
-                Some((send, buf)) => {
-                    while buf.has_remaining() {
-                        ready!(send.poll_send(cx, buf))
-                            .map_err(|err| p.stream_handler.handle_quic_stream_error(err))?;
-                    }
-                    let (send, buf) = p.stream.take().unwrap();
-                    assert!(!buf.has_remaining());
-                    return Poll::Ready(Ok(send));
-                }
-                None => {
-                    let mut opener = (*p.opener).lock().unwrap();
-                    let send = ready!(opener.poll_open_send(cx))
-                        .map_err(|err| p.stream_handler.handle_quic_stream_error(err))?;
-                    let send = BufRecvStream::new(send);
-                    let send = SendStream::new(send);
+            let stream = poll_fn(|cx| {
+                let mut conn = self.conn.lock().unwrap();
+                conn.poll_accept_request_stream(cx)
+            })
+            .await;
 
-                    let buf = WriteBuf::from(UniStreamHeader::WebTransportUni(*p.session_id));
-                    *p.stream = Some((send, buf));
+            let stream = match stream {
+                Ok(Some(s)) => FrameStream::new(BufRecvStream::new(s)),
+                Ok(None) => return Ok(None),
+                Err(err) if err.is_h3_no_error() => return Ok(None),
+                Err(err) => return Err(StreamError::ConnectionError(err)),
+            };
+
+            let mut resolver = { self.conn.lock().unwrap().create_resolver(stream) };
+            // Read the first frame.
+            //
+            // This will determine if it is a webtransport bi-stream or a request stream
+            let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
+
+            match frame {
+                Ok(Some(Frame::WebTransportStream(session_id))) => {
+                    let stream = resolver.frame_stream.into_inner();
+                    return Ok(Some(AcceptedBi::BidiStream(session_id, stream)));
+                }
+                // Make the underlying HTTP/3 connection handle the rest
+                frame => {
+                    let (req, mut resp) = resolver.accept_with_frame(frame)?.resolve().await?;
+                    if ConnectRequest::matches(req.method(), req.extensions().get()) {
+                        // This driver owns one session. Refuse another upgrade on
+                        // its own stream without closing the active session.
+                        let mut response = Response::new(());
+                        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                        resp.send_response(response).await?;
+                        resp.finish().await?;
+                        continue;
+                    }
+                    return Ok(Some(AcceptedBi::Request(Box::new(req), resp)));
                 }
             }
         }
@@ -368,18 +342,16 @@ where
 }
 
 /// An accepted incoming bidirectional stream.
-///
-/// Since
 pub enum AcceptedBi<C: quic::Connection<B>, B: Buf> {
     /// An incoming bidirectional stream
     BidiStream(SessionId, BidiStream<C::BidiStream, B>),
     /// An incoming HTTP/3 request, passed through a webtransport session.
     ///
-    /// This makes it possible to respond to multiple CONNECT requests
+    /// Additional WebTransport CONNECT requests are handled by the dispatcher.
     Request(Box<Request<()>>, RequestStream<C::BidiStream, B>),
 }
 
-/// Future for [`WebTransportSession::accept_uni`]
+/// Future for [`IncomingStreams::accept_uni`]
 pub struct AcceptUni<'a, C, B>
 where
     C: quic::Connection<B>,
@@ -397,14 +369,23 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut conn = self.conn.lock().unwrap();
-        conn.inner.poll_accept_recv(cx)?;
+        if let Err(err) = conn.inner.poll_accept_recv(cx) {
+            return if err.is_h3_no_error() {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Ready(Err(err))
+            };
+        }
 
         // Get the currently available streams
         let streams = conn.inner.accepted_streams_mut();
         if let Some((id, stream)) = streams.wt_uni_streams.pop() {
-            return Poll::Ready(Ok(Some((id, RecvStream::new(stream)))));
+            return Poll::Ready(Ok(Some((id, stream))));
         }
 
         Poll::Pending
     }
 }
+
+#[cfg(test)]
+mod tests;
