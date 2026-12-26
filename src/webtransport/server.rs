@@ -479,6 +479,9 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
     }
 
     /// Accept an incoming unidirectional stream from the client.
+    ///
+    /// Buffered streams are returned in the order h3 queued them. This
+    /// does not imply a transport-level ordering between QUIC streams.
     pub fn accept_uni(&self) -> AcceptUni<'_, C, B> {
         AcceptUni {
             incoming: self,
@@ -619,9 +622,12 @@ where
         let this = self.get_mut();
         let waker = this.incoming.wake.register(&mut this.waiter, cx);
         let mut conn = this.incoming.conn.lock().unwrap();
-        if let Err(err) = conn
-            .inner
-            .poll_accept_recv(&mut Context::from_waker(&waker))
+        // Deliver queued work first. Polling a full queue would cause h3
+        // to reject a new stream even though we are about to free a slot.
+        if conn.inner.accepted_streams_mut().wt_uni_streams.is_empty()
+            && let Err(err) = conn
+                .inner
+                .poll_accept_recv(&mut Context::from_waker(&waker))
         {
             this.waiter = None;
             return if err.is_h3_no_error() {
@@ -631,14 +637,14 @@ where
             };
         }
 
-        // Get the currently available streams
-        let streams = conn.inner.accepted_streams_mut();
-        if let Some((id, stream)) = streams.wt_uni_streams.pop() {
-            this.waiter = None;
-            return Poll::Ready(Ok(Some((id, stream))));
+        // accept_bi can also append here. Keep h3's Vec as the only queue
+        // so every buffered stream counts against the connection limit.
+        let streams = &mut conn.inner.accepted_streams_mut().wt_uni_streams;
+        if streams.is_empty() {
+            return Poll::Pending;
         }
-
-        Poll::Pending
+        this.waiter = None;
+        Poll::Ready(Ok(Some(streams.remove(0))))
     }
 }
 
