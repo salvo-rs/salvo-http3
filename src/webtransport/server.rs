@@ -1,10 +1,13 @@
 //! Provides the server side WebTransport session
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use bytes::Buf;
 use h3::error::connection_error_creators::CloseStream;
@@ -18,7 +21,7 @@ use h3::server::{Connection, RequestStream};
 use h3::stream::{BidiStreamHeader, BufRecvStream, UniStreamHeader};
 use h3::webtransport::SessionId;
 use h3::{ConnectionState, SharedState};
-use h3_datagram::datagram_handler::{DatagramReader, DatagramSender, HandleDatagramsExt};
+use h3_datagram::datagram_handler::{DatagramSender, HandleDatagramsExt};
 use h3_datagram::quic_traits;
 use http::{Method, Request, Response, StatusCode};
 
@@ -68,6 +71,42 @@ async fn send_acceptance(
     .await
 }
 
+mod datagrams;
+pub use datagrams::*;
+
+/// Configure a single WebTransport session and a finite per-connection
+/// budget for unclaimed unidirectional extension streams.
+pub fn server_builder(max_buffered_uni: usize) -> h3::server::Builder {
+    let mut builder = h3::server::builder();
+    builder
+        .enable_webtransport(true)
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .max_webtransport_sessions(1)
+        .max_buffered_extension_streams(max_buffered_uni);
+    builder
+}
+
+/// The first terminal event observed on the session's CONNECT stream.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum SessionClose {
+    /// The peer ended the CONNECT request body.
+    EndOfStream,
+    /// The peer reset the stream.
+    Reset(Code),
+    /// The local endpoint cancelled the session.
+    Local,
+    /// The underlying HTTP/3 connection failed.
+    ConnectionError,
+    /// The CONNECT stream failed for another reason.
+    StreamError,
+}
+
+struct Control<S, B> {
+    stream: RequestStream<S, B>,
+    closed: Option<SessionClose>,
+}
+
 /// WebTransport session driver.
 ///
 /// Maintains the session using the underlying HTTP/3 connection.
@@ -83,7 +122,8 @@ where
     session_id: SessionId,
     /// The underlying HTTP/3 connection
     incoming: IncomingStreams<C, B>,
-    connect_stream: RequestStream<C::BidiStream, B>,
+    control: Mutex<Control<C::BidiStream, B>>,
+    close_wake: Arc<AcceptWake>,
     /// Shared State
     ///
     /// Shared state is already in incoming.conn, but with this it is not necessary to lock the
@@ -108,16 +148,15 @@ where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
     B: Buf,
 {
-    /// Split the session into the underlying connection and stream.
+    /// Split the session into the underlying connection and stream. This drops
+    /// any pending first-frame resolutions or upgrade rejections.
     #[allow(clippy::type_complexity)]
     pub fn split(self) -> (Mutex<Connection<C, B>>, RequestStream<C::BidiStream, B>) {
         let WebTransportSession {
-            incoming,
-            connect_stream,
-            ..
+            incoming, control, ..
         } = self;
 
-        (incoming.conn, connect_stream)
+        (incoming.conn, control.into_inner().unwrap().stream)
     }
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
@@ -182,14 +221,92 @@ where
         Ok(Self {
             session_id,
             incoming: IncomingStreams::new(conn),
-            connect_stream: stream,
+            control: Mutex::new(Control {
+                stream,
+                closed: None,
+            }),
+            close_wake: Arc::default(),
             shared,
         })
     }
 
-    /// Receive a datagram from the client
-    pub fn datagram_reader(&self) -> DatagramReader<C::RecvDatagramHandler> {
-        self.incoming.conn.lock().unwrap().get_datagram_reader()
+    /// Set the maximum number of concurrently resolving bidirectional streams
+    /// and the time budget for each first frame, including any 429 response.
+    /// Defaults to 16 streams and 30 seconds. Configure before sharing the session.
+    pub fn with_bi_limits(mut self, limit: NonZeroUsize, timeout: Duration) -> Self {
+        self.incoming.limit = limit.get();
+        self.incoming.timeout = timeout;
+        self
+    }
+
+    /// Wait for CONNECT to end. All waiters see the same terminal event.
+    ///
+    /// Poll this alongside the incoming dispatcher to observe idle peer closure.
+    /// This driver drains CONNECT DATA without interpreting capsule payloads.
+    /// A peer half-close prevents new opens but leaves ordinary HTTP requests usable.
+    pub async fn closed(&self) -> SessionClose {
+        let mut waiter = None;
+        poll_fn(|cx| {
+            let wake = self.close_wake.register(&mut waiter, cx);
+            let mut control = self.control.lock().unwrap();
+            if let Some(reason) = control.closed {
+                return Poll::Ready(reason);
+            }
+            let reason = match control
+                .stream
+                .poll_recv_data(&mut Context::from_waker(&wake))
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(Some(_))) => {
+                    drop(control);
+                    wake.wake();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(None)) => SessionClose::EndOfStream,
+                Poll::Ready(Err(StreamError::RemoteTerminate { code })) => {
+                    SessionClose::Reset(code)
+                }
+                Poll::Ready(Err(StreamError::ConnectionError(_))) => SessionClose::ConnectionError,
+                Poll::Ready(Err(_)) => SessionClose::StreamError,
+            };
+            control.closed = Some(reason);
+            drop(control);
+            wake.wake();
+            Poll::Ready(reason)
+        })
+        .await
+    }
+
+    /// Abort this CONNECT stream locally. Existing application streams remain
+    /// owned by the caller. This does not shut down the HTTP/3 connection.
+    pub fn close(&self) {
+        let mut control = self.control.lock().unwrap();
+        if control.closed.is_none() {
+            control.closed = Some(SessionClose::Local);
+            control.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+            control.stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+            drop(control);
+            self.close_wake.wake_by_ref();
+        }
+    }
+
+    async fn while_open<T>(
+        &self,
+        operation: impl Future<Output = Result<T, StreamError>>,
+    ) -> Result<T, StreamError> {
+        let mut closed = std::pin::pin!(self.closed());
+        let mut operation = std::pin::pin!(operation);
+        poll_fn(|cx| {
+            if let Poll::Ready(reason) = closed.as_mut().poll(cx) {
+                return Poll::Ready(Err(session_ended(reason)));
+            }
+            let result = operation.as_mut().poll(cx);
+            if let Some(reason) = self.control.lock().unwrap().closed {
+                return Poll::Ready(Err(session_ended(reason)));
+            }
+            result
+        })
+        .await
     }
 
     /// Sends a datagram
@@ -200,7 +317,7 @@ where
             .conn
             .lock()
             .unwrap()
-            .get_datagram_sender(self.connect_stream.send_id())
+            .get_datagram_sender(self.control.lock().unwrap().stream.send_id())
     }
 
     /// Access incoming streams and HTTP requests at the connection level.
@@ -219,19 +336,22 @@ where
     where
         C::BidiStream: SendStreamUnframed<B>,
     {
-        let mut opener = self.opener();
-        let opened = poll_fn(|cx| opener.poll_open_bidi(cx))
-            .await
-            .map_err(|err| self.handle_quic_stream_error(err))?;
-        let mut stream = BufRecvStream::new(opened);
-        let header = BidiStreamHeader::WebTransportBidi(self.session_id).into();
-        write_header(header, |cx, buf| {
-            stream
-                .poll_send(cx, buf)
-                .map_err(|err| self.handle_quic_stream_error(err))
+        self.while_open(async {
+            let mut opener = self.opener();
+            let opened = poll_fn(|cx| opener.poll_open_bidi(cx))
+                .await
+                .map_err(|err| self.handle_quic_stream_error(err))?;
+            let mut stream = BufRecvStream::new(opened);
+            let header = BidiStreamHeader::WebTransportBidi(self.session_id).into();
+            write_header(header, |cx, buf| {
+                stream
+                    .poll_send(cx, buf)
+                    .map_err(|err| self.handle_quic_stream_error(err))
+            })
+            .await?;
+            Ok(stream)
         })
-        .await?;
-        Ok(stream)
+        .await
     }
 
     /// Open a unidirectional stream belonging to this session.
@@ -239,19 +359,22 @@ where
     where
         C::SendStream: SendStreamUnframed<B>,
     {
-        let mut opener = self.opener();
-        let opened = poll_fn(|cx| opener.poll_open_send(cx))
-            .await
-            .map_err(|err| self.handle_quic_stream_error(err))?;
-        let mut stream = BufRecvStream::new(opened);
-        let header = UniStreamHeader::WebTransportUni(self.session_id).into();
-        write_header(header, |cx, buf| {
-            stream
-                .poll_send(cx, buf)
-                .map_err(|err| self.handle_quic_stream_error(err))
+        self.while_open(async {
+            let mut opener = self.opener();
+            let opened = poll_fn(|cx| opener.poll_open_send(cx))
+                .await
+                .map_err(|err| self.handle_quic_stream_error(err))?;
+            let mut stream = BufRecvStream::new(opened);
+            let header = UniStreamHeader::WebTransportUni(self.session_id).into();
+            write_header(header, |cx, buf| {
+                stream
+                    .poll_send(cx, buf)
+                    .map_err(|err| self.handle_quic_stream_error(err))
+            })
+            .await?;
+            Ok(stream)
         })
-        .await?;
-        Ok(stream)
+        .await
     }
 
     /// Returns the session id
@@ -266,6 +389,13 @@ where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
     B: Buf,
 {
+}
+
+fn session_ended(reason: SessionClose) -> StreamError {
+    StreamError::StreamError {
+        code: Code::H3_REQUEST_CANCELLED,
+        reason: format!("WebTransport session ended: {reason:?}"),
+    }
 }
 
 async fn write_header(
@@ -323,12 +453,18 @@ impl Wake for AcceptWake {
     }
 }
 
+type BiResult<C, B> = Result<Option<AcceptedBi<C, B>>, StreamError>;
+type PendingBi<C, B> = Pin<Box<dyn Future<Output = BiResult<C, B>> + Send>>;
+
 /// Connection-level dispatcher for a single WebTransport session.
 /// Additional WebTransport CONNECT requests receive HTTP 429. Ordinary
 /// requests are delivered to the caller along with labelled streams.
 pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
     conn: Mutex<Connection<C, B>>,
     wake: Arc<AcceptWake>,
+    pending: Mutex<VecDeque<PendingBi<C, B>>>,
+    limit: usize,
+    timeout: Duration,
 }
 
 impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
@@ -336,6 +472,9 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
         Self {
             conn: Mutex::new(conn),
             wake: Arc::default(),
+            pending: Mutex::default(),
+            limit: 16,
+            timeout: Duration::from_secs(30),
         }
     }
 
@@ -351,53 +490,102 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
     ///
     /// Only connection shutdown yields `Ok(None)`. A stream ending before its
     /// first frame is reset and reported as `H3_REQUEST_INCOMPLETE` by h3.
-    pub async fn accept_bi(&self) -> Result<Option<AcceptedBi<C, B>>, StreamError> {
-        loop {
-            let stream = {
-                let mut waiter = None;
-                poll_fn(|cx| {
-                    let waker = self.wake.register(&mut waiter, cx);
-                    let mut conn = self.conn.lock().unwrap();
-                    conn.poll_accept_request_stream(&mut Context::from_waker(&waker))
-                })
-                .await
-            };
-
-            let stream = match stream {
-                Ok(Some(s)) => FrameStream::new(BufRecvStream::new(s)),
-                Ok(None) => return Ok(None),
-                Err(err) if err.is_h3_no_error() => return Ok(None),
-                Err(err) => return Err(StreamError::ConnectionError(err)),
-            };
-
-            let mut resolver = { self.conn.lock().unwrap().create_resolver(stream) };
-            // Read the first frame.
-            //
-            // This will determine if it is a webtransport bi-stream or a request stream
-            let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
-
-            match frame {
-                Ok(Some(Frame::WebTransportStream(session_id))) => {
-                    let stream = resolver.frame_stream.into_inner();
-                    return Ok(Some(AcceptedBi::BidiStream(session_id, stream)));
-                }
-                // Make the underlying HTTP/3 connection handle the rest
-                frame => {
-                    let (req, mut resp) = resolver.accept_with_frame(frame)?.resolve().await?;
-                    if ConnectRequest::matches(req.method(), req.extensions().get()) {
-                        // This driver owns one session. Refuse another upgrade on
-                        // its own stream without closing the active session.
-                        let mut response = Response::new(());
-                        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-                        resp.send_response(response).await?;
-                        resp.finish().await?;
-                        continue;
-                    }
-                    return Ok(Some(AcceptedBi::Request(Box::new(req), resp)));
+    ///
+    /// Dropping this future leaves accepted streams in the dispatcher for
+    /// the next caller. Polling drives all pending resolutions, in readiness
+    /// order. A timeout drops just that resolver and reports H3_REQUEST_CANCELLED.
+    pub async fn accept_bi(&self) -> BiResult<C, B>
+    where
+        C: 'static,
+        C::BidiStream: Send + 'static,
+        <C::BidiStream as quic::RecvStream>::Buf: Send,
+        B: Send + 'static,
+    {
+        let mut waiter = None;
+        poll_fn(|cx| {
+            let waker = self.wake.register(&mut waiter, cx);
+            let cx = &mut Context::from_waker(&waker);
+            let mut pending = self.pending.lock().unwrap();
+            // Poll each existing resolver once before admitting more work.
+            for _ in 0..pending.len() {
+                let mut task = pending.pop_front().unwrap();
+                match task.as_mut().poll(cx) {
+                    Poll::Pending => pending.push_back(task),
+                    Poll::Ready(Ok(None)) => {}
+                    Poll::Ready(result) => return Poll::Ready(result),
                 }
             }
-        }
+            for _ in 0..self.limit {
+                if pending.len() >= self.limit {
+                    return Poll::Pending;
+                }
+                let mut conn = self.conn.lock().unwrap();
+                let stream = match conn.poll_accept_request_stream(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(Some(stream))) => stream,
+                    Poll::Ready(result) => {
+                        pending.clear();
+                        return Poll::Ready(match result {
+                            Err(err) if !err.is_h3_no_error() => {
+                                Err(StreamError::ConnectionError(err))
+                            }
+                            _ => Ok(None),
+                        });
+                    }
+                };
+                let resolver = conn.create_resolver(FrameStream::new(BufRecvStream::new(stream)));
+                drop(conn);
+                let mut task = Box::pin(resolve_bi(resolver, self.timeout));
+                match task.as_mut().poll(cx) {
+                    Poll::Pending => pending.push_back(task),
+                    Poll::Ready(Ok(None)) => {}
+                    Poll::Ready(result) => return Poll::Ready(result),
+                }
+            }
+            // A burst of immediately rejected upgrades must yield to the executor.
+            if pending.len() < self.limit {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
     }
+}
+
+async fn resolve_bi<C: quic::Connection<B>, B: Buf>(
+    mut resolver: h3::server::RequestResolver<C, B>,
+    timeout: Duration,
+) -> BiResult<C, B> {
+    let mut deadline = futures_timer::Delay::new(timeout);
+    let mut resolve = std::pin::pin!(async move {
+        let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
+        if let Ok(Some(Frame::WebTransportStream(id))) = frame {
+            return Ok(Some(AcceptedBi::BidiStream(
+                id,
+                resolver.frame_stream.into_inner(),
+            )));
+        }
+        let (req, mut resp) = resolver.accept_with_frame(frame)?.resolve().await?;
+        if ConnectRequest::matches(req.method(), req.extensions().get()) {
+            let mut response = Response::new(());
+            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            resp.send_response(response).await?;
+            resp.finish().await?;
+            Ok(None)
+        } else {
+            Ok(Some(AcceptedBi::Request(Box::new(req), resp)))
+        }
+    });
+    poll_fn(|cx| {
+        if Pin::new(&mut deadline).poll(cx).is_ready() {
+            return Poll::Ready(Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                reason: "timed out resolving incoming stream".into(),
+            }));
+        }
+        resolve.as_mut().poll(cx)
+    })
+    .await
 }
 
 /// An accepted incoming bidirectional stream.

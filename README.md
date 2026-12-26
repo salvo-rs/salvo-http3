@@ -23,7 +23,11 @@ built-in integration should use the version selected by their Salvo release.
 
 ## Accepting WebTransport sessions
 
-Enable extended CONNECT, datagrams and WebTransport on the HTTP/3 server.
+Use `webtransport::server::server_builder` to enable extended CONNECT,
+datagrams and WebTransport, advertise one session, and set a finite buffer
+for unclaimed unidirectional extension streams. The example allows 16
+per connection. Choose a limit based on memory and stream budgets. Excess
+streams are rejected without ending the session.
 Validate each upgrade while you still own the request and can route ordinary
 HTTP requests separately.
 
@@ -38,8 +42,14 @@ The following helper uses the Quinn adapter, `bytes` 1 and `http` 1.
 use bytes::Bytes;
 use salvo_http3::{
     error::StreamError, quinn, server,
-    webtransport::server::{ConnectRequest, WebTransportSession},
+    webtransport::server::{ConnectRequest, WebTransportSession, server_builder},
 };
+
+async fn build_connection(
+    transport: quinn::Connection,
+) -> Result<server::Connection<quinn::Connection, Bytes>, salvo_http3::error::ConnectionError> {
+    server_builder(16).build(transport).await
+}
 
 async fn accept_session(
     request: http::Request<()>,
@@ -50,6 +60,26 @@ async fn accept_session(
     WebTransportSession::accept(upgrade, stream, connection).await
 }
 ```
+
+## Driving the session
+
+- Poll `session.closed()` alongside stream acceptance. It drains CONNECT DATA
+  and reports the first terminal event to all waiters. The driver does not
+  interpret capsules. A peer FIN or reset, or a local `session.close()`,
+  prevents new opens and interrupts pending opens. Ordinary HTTP requests
+  remain available. Callers retain responsibility for already opened streams.
+- `accept_bi()` retains partially received requests across cancellation.
+  It returns ready streams even when an earlier stream is blocked. The
+  dispatcher resolves up to 16 streams concurrently and allows 30 seconds
+  per stream, including sending a 429. Tune these with `with_bi_limits`.
+  Polling drives progress. A timeout drops the resolver and reports
+  `H3_REQUEST_CANCELLED`. Continue accepting after stream-local errors.
+  Splitting the session drops the dispatcher's pending resolutions.
+- `datagram_reader()` now returns a session reader. When migrating, handle
+  `ReadDatagramError::Stream` for transport errors and forward the complete
+  datagram in `ReadDatagramError::Other` to the appropriate consumer. For
+  multiple extensions, run one `connection_datagram_reader()` and dispatch
+  by stream ID. Multiple readers compete for the same connection queue.
 
 ## Migrating from 0.7
 

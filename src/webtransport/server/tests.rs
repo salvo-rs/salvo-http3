@@ -112,10 +112,15 @@ fn empty_stream_then_valid_stream_then_connection_close() {
     let mut header: WriteBuf<&'static [u8]> = BidiStreamHeader::WebTransportBidi(session).into();
     let transport = MockConnection {
         input: [
-            MockStream { id: 72, data: None },
+            MockStream {
+                id: 72,
+                data: None,
+                gate: None,
+            },
             MockStream {
                 id: 76,
                 data: Some(header.copy_to_bytes(header.remaining())),
+                gate: None,
             },
         ]
         .into(),
@@ -191,16 +196,21 @@ fn settings_stream(webtransport: bool, datagram: bool) -> MockStream {
     MockStream {
         id: 2,
         data: Some(data.into()),
+        gate: None,
     }
 }
 
-async fn handshake(
-    mut transport: MockConnection,
-) -> Result<WebTransportSession<MockConnection, Bytes>, StreamError> {
+fn http_stream(id: u64, connect: bool) -> MockStream {
     let mut ext = http::Extensions::new();
-    ext.insert(Protocol::WEB_TRANSPORT);
+    if connect {
+        ext.insert(Protocol::WEB_TRANSPORT);
+    }
     let header = h3::proto::headers::Header::request(
-        Method::CONNECT,
+        if connect {
+            Method::CONNECT
+        } else {
+            Method::GET
+        },
         "https://example.org/session".parse().unwrap(),
         http::HeaderMap::new(),
         ext,
@@ -209,15 +219,20 @@ async fn handshake(
     let mut body = Vec::new();
     h3::qpack::encode_stateless(&mut body, header).unwrap();
     let mut frame: WriteBuf<&'static [u8]> = Frame::Headers(body.into()).into();
-    transport.input.push_back(MockStream {
-        id: 0,
+    MockStream {
+        id,
         data: Some(frame.copy_to_bytes(frame.remaining())),
-    });
-    let mut conn = h3::server::builder()
-        .enable_webtransport(true)
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_webtransport_sessions(1)
+        gate: None,
+    }
+}
+
+async fn handshake(
+    mut transport: MockConnection,
+) -> Result<WebTransportSession<MockConnection, Bytes>, StreamError> {
+    let mut request = http_stream(0, true);
+    request.gate = Some(transport.control.clone());
+    transport.input.push_front(request);
+    let mut conn = server_builder(16)
         .send_grease(false)
         .build(transport)
         .await
@@ -254,6 +269,7 @@ fn delayed_settings_still_validate_capabilities_and_propagate_control_errors() {
             MockStream {
                 id: 2,
                 data: Some(Bytes::from_static(&[0, 1, 0])),
+                gate: None,
             },
             Code::H3_MISSING_SETTINGS,
         ),
@@ -300,6 +316,7 @@ fn uni_accept_is_woken_regardless_of_poll_order_or_bi_cancellation() {
         input.lock().unwrap().deliver(MockStream {
             id: 6,
             data: Some(header.copy_to_bytes(header.remaining())),
+            gate: None,
         });
         assert_eq!(b.fired(), !cancel);
         if let Some(bi) = bi.as_mut() {
@@ -365,6 +382,7 @@ type OpenWaiters = Arc<Mutex<Vec<Option<Waker>>>>;
 
 #[derive(Default)]
 struct MockConnection {
+    control: Arc<Mutex<Gate>>,
     input: VecDeque<MockStream>,
     next_uni_id: u64,
     close_code: Option<Code>,
@@ -429,7 +447,11 @@ impl OpenStreams<Bytes> for MockConnection {
     ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
         let id = 3 + self.next_uni_id;
         self.next_uni_id += 4;
-        Poll::Ready(Ok(MockStream { id, data: None }))
+        Poll::Ready(Ok(MockStream {
+            id,
+            data: None,
+            gate: None,
+        }))
     }
 
     fn close(&mut self, _: Code, _: &[u8]) {}
@@ -459,6 +481,7 @@ impl MockOpener {
         Poll::Ready(Ok(MockStream {
             id: base + slot as u64 * 4,
             data: None,
+            gate: None,
         }))
     }
 }
@@ -529,9 +552,24 @@ impl SendStreamUnframed<Bytes> for MockStream {
     }
 }
 
+#[derive(Default)]
+struct Gate {
+    open: bool,
+    reset: bool,
+    waiter: Option<Waker>,
+}
+
+impl Gate {
+    fn release(&mut self) {
+        self.open = true;
+        self.waiter.take().unwrap().wake();
+    }
+}
+
 struct MockStream {
     id: u64,
     data: Option<Bytes>,
+    gate: Option<Arc<Mutex<Gate>>>,
 }
 
 impl quic::RecvStream for MockStream {
@@ -539,8 +577,22 @@ impl quic::RecvStream for MockStream {
 
     fn poll_data(
         &mut self,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+        if let Some(gate) = &self.gate
+            && (self.id != 0 || self.data.is_none())
+        {
+            let mut gate = gate.lock().unwrap();
+            if !gate.open {
+                gate.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if gate.reset {
+                return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated {
+                    error_code: Code::H3_REQUEST_CANCELLED.value(),
+                }));
+            }
+        }
         // The control stream stays open after SETTINGS.
         if self.id == 2 && self.data.is_none() {
             return Poll::Pending;
@@ -565,14 +617,190 @@ impl quic::SendStream<Bytes> for MockStream {
     }
 
     fn poll_finish(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        if self.id == 12 {
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
 
     fn reset(&mut self, code: u64) {
-        assert_eq!(code, Code::H3_REQUEST_INCOMPLETE.value());
+        assert!(
+            code == Code::H3_REQUEST_INCOMPLETE.value()
+                || code == Code::H3_REQUEST_CANCELLED.value()
+        );
     }
 
     fn send_id(&self) -> StreamId {
         StreamId::try_from(self.id).unwrap()
     }
+}
+
+fn configured_transport() -> MockConnection {
+    let transport = MockConnection::default();
+    transport.incoming.lock().unwrap().stream = Some(settings_stream(true, true));
+    transport
+}
+
+#[test]
+fn pending_headers_survive_cancellation_and_do_not_hold_up_requests() {
+    let mut transport = configured_transport();
+    let gate = Arc::new(Mutex::new(Gate::default()));
+    let mut slow = http_stream(4, false);
+    slow.gate = Some(gate.clone());
+    transport.input.push_back(slow);
+    let session = ready(handshake(transport)).unwrap();
+    let incoming = session.incoming();
+    {
+        let mut first = std::pin::pin!(incoming.accept_bi());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    incoming.conn.lock().unwrap().inner.conn.input.extend([
+        http_stream(8, false),
+        http_stream(12, true), // 429 finish waits for transport credit
+        http_stream(16, false),
+    ]);
+    for id in [8, 16, 4] {
+        if id == 4 {
+            gate.lock().unwrap().release();
+        }
+        let Some(AcceptedBi::Request(_, stream)) = ready(incoming.accept_bi()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(stream.id(), StreamId::try_from(id).unwrap());
+    }
+}
+
+#[test]
+fn pending_work_is_bounded_and_timeout_releases_its_slot() {
+    let mut transport = configured_transport();
+    let mut slow = http_stream(4, false);
+    slow.gate = Some(Arc::default());
+    transport.input.extend([slow, http_stream(8, false)]);
+    let session = ready(handshake(transport))
+        .unwrap()
+        .with_bi_limits(NonZeroUsize::MIN, Duration::from_millis(100));
+    let incoming = session.incoming();
+    let mut first = std::pin::pin!(incoming.accept_bi());
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(incoming.pending.lock().unwrap().len(), 1);
+    assert_eq!(incoming.conn.lock().unwrap().inner.conn.input.len(), 1);
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::park_timeout(Duration::from_millis(250));
+        if let Poll::Ready(result) = first.as_mut().poll(&mut cx) {
+            assert!(matches!(
+                result,
+                Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    ..
+                })
+            ));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(matches!(
+        ready(incoming.accept_bi()),
+        Ok(Some(AcceptedBi::Request(..)))
+    ));
+}
+
+struct ThreadWake(std::thread::Thread);
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+#[test]
+fn connect_end_notifies_every_waiter_and_blocks_opens_but_not_http() {
+    for reason in [
+        SessionClose::EndOfStream,
+        SessionClose::Reset(Code::H3_REQUEST_CANCELLED),
+        SessionClose::Local,
+    ] {
+        let mut transport = configured_transport();
+        let control = transport.control.clone();
+        transport.input.push_back(http_stream(4, false));
+        let session = ready(handshake(transport)).unwrap();
+        let mut a = std::pin::pin!(session.closed());
+        let mut b = std::pin::pin!(session.closed());
+        let mut opening = std::pin::pin!(session.open_uni());
+        let first = Arc::new(Signal::default());
+        let second = Arc::new(Signal::default());
+        for (waiter, signal) in [(a.as_mut(), &first), (b.as_mut(), &second)] {
+            assert!(
+                waiter
+                    .poll(&mut Context::from_waker(&Waker::from(signal.clone())))
+                    .is_pending()
+            );
+        }
+        assert!(
+            opening
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        if reason == SessionClose::Local {
+            session.close();
+        } else {
+            let mut gate = control.lock().unwrap();
+            gate.reset = matches!(reason, SessionClose::Reset(_));
+            gate.release();
+        }
+        assert!(first.fired() && second.fired());
+        assert_eq!(ready(a), reason);
+        assert_eq!(ready(b), reason);
+        session.close();
+        assert_eq!(ready(session.closed()), reason);
+        assert!(ready(opening).is_err());
+        assert!(ready(session.open_bi()).is_err());
+        assert!(matches!(
+            ready(session.incoming().accept_bi()),
+            Ok(Some(AcceptedBi::Request(..)))
+        ));
+    }
+}
+
+#[test]
+fn builder_advertises_one_session_and_limits_buffered_streams() {
+    let mut transport = configured_transport();
+    transport.input.push_back(http_stream(4, false));
+    let mut conn = ready(server_builder(1).send_grease(false).build(transport)).unwrap();
+    let settings = Settings::try_from(conn.inner.config).unwrap();
+    assert_eq!(settings.get(SettingId::WEBTRANSPORT_MAX_SESSIONS), Some(1));
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = conn.inner.poll_accept_recv(&mut cx);
+    for id in [6, 10] {
+        let [_, mut header] = headers();
+        conn.inner
+            .conn
+            .incoming
+            .lock()
+            .unwrap()
+            .deliver(MockStream {
+                id,
+                data: Some(header.copy_to_bytes(header.remaining())),
+                gate: None,
+            });
+        let _ = conn.inner.poll_accept_recv(&mut cx);
+    }
+    assert_eq!(conn.inner.accepted_streams_mut().wt_uni_streams.len(), 1);
+    let incoming = IncomingStreams::new(conn);
+    let (_, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
+    assert_eq!(
+        quic::RecvStream::recv_id(&stream),
+        StreamId::try_from(6).unwrap()
+    );
+    assert!(matches!(
+        ready(incoming.accept_bi()),
+        Ok(Some(AcceptedBi::Request(..)))
+    ));
 }
