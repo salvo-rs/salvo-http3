@@ -770,6 +770,47 @@ fn connect_end_notifies_every_waiter_and_blocks_opens_but_not_http() {
 }
 
 #[test]
+fn queued_uni_streams_keep_their_turn_under_continuous_arrivals() {
+    let transport = configured_transport();
+    let input = transport.incoming.clone();
+    let conn = ready(server_builder(3).send_grease(false).build(transport)).unwrap();
+    let incoming = IncomingStreams::new(conn);
+    let mut bi = std::pin::pin!(incoming.accept_bi());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(bi.as_mut().poll(&mut cx).is_pending());
+
+    let deliver = |id| {
+        let [_, mut header] = headers();
+        input.lock().unwrap().deliver(MockStream {
+            id,
+            data: Some(header.copy_to_bytes(header.remaining())),
+            gate: None,
+        });
+    };
+    let next = || {
+        let (session, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
+        assert_eq!(session, SessionId::try_from(68).unwrap());
+        quic::RecvStream::recv_id(&stream)
+    };
+
+    // Drive the shared h3 connection until all three slots are occupied.
+    for id in [6, 10, 14] {
+        deliver(id);
+        assert!(bi.as_mut().poll(&mut cx).is_pending());
+    }
+    for id in (18..=54).step_by(4) {
+        deliver(id);
+        assert_eq!(next(), StreamId::try_from(id - 12).unwrap());
+        // The new arrival must stay on the transport until space is free.
+        assert!(input.lock().unwrap().stream.is_some());
+        assert!(bi.as_mut().poll(&mut cx).is_pending());
+    }
+    for id in [46, 50, 54] {
+        assert_eq!(next(), StreamId::try_from(id).unwrap());
+    }
+}
+
+#[test]
 fn builder_advertises_one_session_and_limits_buffered_streams() {
     let mut transport = configured_transport();
     transport.input.push_back(http_stream(4, false));
