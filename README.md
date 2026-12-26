@@ -27,6 +27,11 @@ Enable extended CONNECT, datagrams and WebTransport on the HTTP/3 server.
 Validate each upgrade while you still own the request and can route ordinary
 HTTP requests separately.
 
+If the request arrives before the peer's SETTINGS, acceptance waits for
+them while driving the HTTP/3 control stream. Apply your runtime's handshake
+timeout to the acceptance future. Once connected, separate tasks may wait
+for unidirectional and bidirectional streams or open streams concurrently.
+
 The following helper uses the Quinn adapter, `bytes` 1 and `http` 1.
 
 ```rust

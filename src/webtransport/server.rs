@@ -1,9 +1,10 @@
 //! Provides the server side WebTransport session
 
+use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Buf;
 use h3::error::connection_error_creators::CloseStream;
@@ -83,7 +84,6 @@ where
     /// The underlying HTTP/3 connection
     incoming: IncomingStreams<C, B>,
     connect_stream: RequestStream<C::BidiStream, B>,
-    opener: Mutex<C::OpenStreams>,
     /// Shared State
     ///
     /// Shared state is already in incoming.conn, but with this it is not necessary to lock the
@@ -123,13 +123,31 @@ where
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
     ///
     /// Validate the incoming request with [ConnectRequest::new] before calling.
+    /// If CONNECT arrives before the client's SETTINGS, this drives the control
+    /// stream until SETTINGS arrive. Apply a handshake deadline at the caller.
     pub async fn accept(
         _request: ConnectRequest,
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
     ) -> Result<Self, StreamError> {
         let shared = conn.inner.shared.clone();
-        let config = shared.settings();
+        // h3 returns owned defaults until it receives SETTINGS. The first
+        // control frame must be SETTINGS. Even a pending poll can install
+        // them if h3 subsequently waits to send its GREASE stream.
+        let config = poll_fn(|cx| {
+            if let Cow::Borrowed(settings) = shared.settings() {
+                return Poll::Ready(Ok(*settings));
+            }
+            let _ = conn
+                .inner
+                .poll_control(cx)
+                .map_err(StreamError::ConnectionError)?;
+            match shared.settings() {
+                Cow::Borrowed(settings) => Poll::Ready(Ok(*settings)),
+                Cow::Owned(_) => Poll::Pending,
+            }
+        })
+        .await?;
 
         if !config.enable_webtransport() {
             return Err(StreamError::ConnectionError(
@@ -161,15 +179,9 @@ where
         .await?;
 
         let session_id = stream.send_id().into();
-        let conn_inner = &mut conn.inner.conn;
-        let opener = Mutex::new(conn_inner.opener());
-
         Ok(Self {
             session_id,
-            opener,
-            incoming: IncomingStreams {
-                conn: Mutex::new(conn),
-            },
+            incoming: IncomingStreams::new(conn),
             connect_stream: stream,
             shared,
         })
@@ -196,12 +208,19 @@ where
         &self.incoming
     }
 
+    // Backends can store one pending operation per direction in an opener.
+    // Each caller must retain its own opener while waiting for stream credit.
+    fn opener(&self) -> C::OpenStreams {
+        self.incoming.conn.lock().unwrap().inner.conn.opener()
+    }
+
     /// Open a bidirectional stream belonging to this session.
     pub async fn open_bi(&self) -> Result<BidiStream<C::BidiStream, B>, StreamError>
     where
         C::BidiStream: SendStreamUnframed<B>,
     {
-        let opened = poll_fn(|cx| self.opener.lock().unwrap().poll_open_bidi(cx))
+        let mut opener = self.opener();
+        let opened = poll_fn(|cx| opener.poll_open_bidi(cx))
             .await
             .map_err(|err| self.handle_quic_stream_error(err))?;
         let mut stream = BufRecvStream::new(opened);
@@ -220,7 +239,8 @@ where
     where
         C::SendStream: SendStreamUnframed<B>,
     {
-        let opened = poll_fn(|cx| self.opener.lock().unwrap().poll_open_send(cx))
+        let mut opener = self.opener();
+        let opened = poll_fn(|cx| opener.poll_open_send(cx))
             .await
             .map_err(|err| self.handle_quic_stream_error(err))?;
         let mut stream = BufRecvStream::new(opened);
@@ -268,17 +288,63 @@ async fn write_header(
     Ok(())
 }
 
+// h3 polls incoming unidirectional streams from *both* accept paths.
+// Give the transport one stable waker, even when callers are separate
+// tasks. Each pending accept owns its registration, so cancellation drops
+// the task reference without disturbing the other waiters.
+#[derive(Default)]
+struct AcceptWake(Mutex<Vec<Weak<Waker>>>);
+
+impl AcceptWake {
+    fn register(self: &Arc<Self>, slot: &mut Option<Arc<Waker>>, cx: &Context<'_>) -> Waker {
+        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let current = Arc::new(cx.waker().clone());
+            let mut waiters = self.0.lock().unwrap();
+            waiters.retain(|w| w.strong_count() != 0);
+            waiters.push(Arc::downgrade(&current));
+            drop(waiters);
+            *slot = Some(current);
+        }
+        Waker::from(self.clone())
+    }
+}
+
+impl Wake for AcceptWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Never call a task's waker under the registration lock.
+        let waiters = self.0.lock().unwrap().clone();
+        for waiter in waiters.iter().filter_map(Weak::upgrade) {
+            waiter.wake_by_ref();
+        }
+    }
+}
+
 /// Connection-level dispatcher for a single WebTransport session.
 /// Additional WebTransport CONNECT requests receive HTTP 429. Ordinary
 /// requests are delivered to the caller along with labelled streams.
 pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
     conn: Mutex<Connection<C, B>>,
+    wake: Arc<AcceptWake>,
 }
 
 impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
+    fn new(conn: Connection<C, B>) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            wake: Arc::default(),
+        }
+    }
+
     /// Accept an incoming unidirectional stream from the client.
     pub fn accept_uni(&self) -> AcceptUni<'_, C, B> {
-        AcceptUni { conn: &self.conn }
+        AcceptUni {
+            incoming: self,
+            waiter: None,
+        }
     }
 
     /// Accepts an incoming bidirectional stream or request.
@@ -287,11 +353,15 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
     /// first frame is reset and reported as `H3_REQUEST_INCOMPLETE` by h3.
     pub async fn accept_bi(&self) -> Result<Option<AcceptedBi<C, B>>, StreamError> {
         loop {
-            let stream = poll_fn(|cx| {
-                let mut conn = self.conn.lock().unwrap();
-                conn.poll_accept_request_stream(cx)
-            })
-            .await;
+            let stream = {
+                let mut waiter = None;
+                poll_fn(|cx| {
+                    let waker = self.wake.register(&mut waiter, cx);
+                    let mut conn = self.conn.lock().unwrap();
+                    conn.poll_accept_request_stream(&mut Context::from_waker(&waker))
+                })
+                .await
+            };
 
             let stream = match stream {
                 Ok(Some(s)) => FrameStream::new(BufRecvStream::new(s)),
@@ -346,7 +416,8 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
-    conn: &'a Mutex<Connection<C, B>>,
+    incoming: &'a IncomingStreams<C, B>,
+    waiter: Option<Arc<Waker>>,
 }
 
 impl<'a, C, B> Future for AcceptUni<'a, C, B>
@@ -357,8 +428,14 @@ where
     type Output = Result<Option<(SessionId, RecvStream<C::RecvStream, B>)>, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut conn = self.conn.lock().unwrap();
-        if let Err(err) = conn.inner.poll_accept_recv(cx) {
+        let this = self.get_mut();
+        let waker = this.incoming.wake.register(&mut this.waiter, cx);
+        let mut conn = this.incoming.conn.lock().unwrap();
+        if let Err(err) = conn
+            .inner
+            .poll_accept_recv(&mut Context::from_waker(&waker))
+        {
+            this.waiter = None;
             return if err.is_h3_no_error() {
                 Poll::Ready(Ok(None))
             } else {
@@ -369,6 +446,7 @@ where
         // Get the currently available streams
         let streams = conn.inner.accepted_streams_mut();
         if let Some((id, stream)) = streams.wt_uni_streams.pop() {
+            this.waiter = None;
             return Poll::Ready(Ok(Some((id, stream))));
         }
 

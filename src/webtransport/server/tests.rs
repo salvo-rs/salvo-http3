@@ -1,6 +1,8 @@
-use std::task::Waker;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
+use h3::proto::frame::{SettingId, Settings};
 use h3::quic::{ConnectionErrorIncoming, StreamErrorIncoming, StreamId};
 
 use super::*;
@@ -96,8 +98,7 @@ fn failed_or_stalled_writes_return_errors() {
     }
 }
 
-// All transport operations in this harness complete synchronously. The h3
-// server and its frame reader and request resolver are the production ones.
+// Use the real h3 server and request resolver over a controllable transport.
 fn ready<T>(future: impl Future<Output = T>) -> T {
     match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(value) => value,
@@ -117,9 +118,9 @@ fn empty_stream_then_valid_stream_then_connection_close() {
                 data: Some(header.copy_to_bytes(header.remaining())),
             },
         ]
-        .into_iter(),
-        next_uni_id: 3,
-        close_code: Code::H3_NO_ERROR,
+        .into(),
+        close_code: Some(Code::H3_NO_ERROR),
+        ..Default::default()
     };
     let conn = ready(
         h3::server::builder()
@@ -128,9 +129,7 @@ fn empty_stream_then_valid_stream_then_connection_close() {
             .build(transport),
     )
     .unwrap();
-    let incoming = IncomingStreams {
-        conn: Mutex::new(conn),
-    };
+    let incoming = IncomingStreams::new(conn);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::StreamError {
@@ -152,34 +151,241 @@ fn empty_stream_then_valid_stream_then_connection_close() {
 #[test]
 fn abnormal_connection_close_is_an_error() {
     let transport = MockConnection {
-        input: [].into_iter(),
-        next_uni_id: 3,
-        close_code: Code::H3_INTERNAL_ERROR,
+        close_code: Some(Code::H3_INTERNAL_ERROR),
+        ..Default::default()
     };
     let conn = ready(h3::server::builder().send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams {
-        conn: Mutex::new(conn),
-    };
+    let incoming = IncomingStreams::new(conn);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::ConnectionError(_))
     ));
 }
 
-struct MockConnection<const N: usize> {
-    input: std::array::IntoIter<MockStream, N>,
-    next_uni_id: u64,
-    close_code: Code,
+#[derive(Default)]
+struct Signal(AtomicBool);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
-impl<const N: usize> quic::Connection<Bytes> for MockConnection<N> {
+impl Signal {
+    fn fired(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+}
+
+fn settings_stream(webtransport: bool, datagram: bool) -> MockStream {
+    let mut settings = Settings::default();
+    settings
+        .insert(SettingId::ENABLE_WEBTRANSPORT, webtransport as u64)
+        .unwrap();
+    settings
+        .insert(SettingId::H3_DATAGRAM, datagram as u64)
+        .unwrap();
+    let mut frame: WriteBuf<&'static [u8]> = Frame::Settings(settings).into();
+    let mut data = vec![0]; // HTTP/3 control stream type
+    data.extend_from_slice(&frame.copy_to_bytes(frame.remaining()));
+    MockStream {
+        id: 2,
+        data: Some(data.into()),
+    }
+}
+
+async fn handshake(
+    mut transport: MockConnection,
+) -> Result<WebTransportSession<MockConnection, Bytes>, StreamError> {
+    let mut ext = http::Extensions::new();
+    ext.insert(Protocol::WEB_TRANSPORT);
+    let header = h3::proto::headers::Header::request(
+        Method::CONNECT,
+        "https://example.org/session".parse().unwrap(),
+        http::HeaderMap::new(),
+        ext,
+    )
+    .unwrap();
+    let mut body = Vec::new();
+    h3::qpack::encode_stateless(&mut body, header).unwrap();
+    let mut frame: WriteBuf<&'static [u8]> = Frame::Headers(body.into()).into();
+    transport.input.push_back(MockStream {
+        id: 0,
+        data: Some(frame.copy_to_bytes(frame.remaining())),
+    });
+    let mut conn = h3::server::builder()
+        .enable_webtransport(true)
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .max_webtransport_sessions(1)
+        .send_grease(false)
+        .build(transport)
+        .await
+        .unwrap();
+    let resolver = conn.accept().await.unwrap().unwrap();
+    let (req, stream) = resolver.resolve_request().await?;
+    let upgrade = ConnectRequest::new(req.method(), req.extensions().get())?;
+    WebTransportSession::accept(upgrade, stream, conn).await
+}
+
+#[test]
+fn connect_before_settings_waits_for_the_control_stream() {
+    let transport = MockConnection::default();
+    let incoming = transport.incoming.clone();
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut accept = std::pin::pin!(handshake(transport));
+    assert!(accept.as_mut().poll(&mut cx).is_pending());
+    incoming
+        .lock()
+        .unwrap()
+        .deliver(settings_stream(true, true));
+    assert!(signal.fired());
+    assert!(matches!(accept.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn delayed_settings_still_validate_capabilities_and_propagate_control_errors() {
+    for (stream, expected) in [
+        (settings_stream(false, true), Code::H3_SETTINGS_ERROR),
+        (settings_stream(true, false), Code::H3_SETTINGS_ERROR),
+        (
+            MockStream {
+                id: 2,
+                data: Some(Bytes::from_static(&[0, 1, 0])),
+            },
+            Code::H3_MISSING_SETTINGS,
+        ),
+    ] {
+        let transport = MockConnection::default();
+        let incoming = transport.incoming.clone();
+        let mut accept = std::pin::pin!(handshake(transport));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(accept.as_mut().poll(&mut cx).is_pending());
+        incoming.lock().unwrap().deliver(stream);
+        assert!(matches!(
+            accept.as_mut().poll(&mut cx),
+            Poll::Ready(Err(StreamError::ConnectionError(ConnectionError::Local {
+                error: h3::error::LocalError::Application { code, .. }, ..
+            }))) if code == expected
+        ));
+    }
+}
+
+#[test]
+fn uni_accept_is_woken_regardless_of_poll_order_or_bi_cancellation() {
+    for (bi_last, cancel) in [(true, false), (true, true), (false, false)] {
+        let transport = MockConnection::default();
+        let input = transport.incoming.clone();
+        input.lock().unwrap().stream = Some(settings_stream(true, true));
+        let session = ready(handshake(transport)).unwrap();
+        let a = Arc::new(Signal::default());
+        let b = Arc::new(Signal::default());
+        let wa = Waker::from(a.clone());
+        let wb = Waker::from(b.clone());
+        let mut ca = Context::from_waker(&wa);
+        let mut cb = Context::from_waker(&wb);
+        let mut uni = std::pin::pin!(session.incoming().accept_uni());
+        let mut bi = Box::pin(session.incoming().accept_bi());
+        if bi_last {
+            assert!(uni.as_mut().poll(&mut ca).is_pending());
+        }
+        assert!(bi.as_mut().poll(&mut cb).is_pending());
+        if !bi_last {
+            assert!(uni.as_mut().poll(&mut ca).is_pending());
+        }
+        let mut bi = (!cancel).then_some(bi);
+        let [_, mut header] = headers();
+        input.lock().unwrap().deliver(MockStream {
+            id: 6,
+            data: Some(header.copy_to_bytes(header.remaining())),
+        });
+        assert_eq!(b.fired(), !cancel);
+        if let Some(bi) = bi.as_mut() {
+            assert!(bi.as_mut().poll(&mut cb).is_pending());
+        }
+        assert!(a.fired());
+        let Poll::Ready(Ok(Some((id, _)))) = uni.as_mut().poll(&mut ca) else {
+            panic!("the uni accept was woken without its stream");
+        };
+        assert_eq!(id, SessionId::try_from(68).unwrap());
+    }
+}
+
+#[test]
+fn concurrent_opens_have_independent_stream_credit_waiters() {
+    for bidi in [false, true] {
+        let transport = MockConnection::default();
+        transport.incoming.lock().unwrap().stream = Some(settings_stream(true, true));
+        let opening = transport.opening.clone();
+        let session = ready(handshake(transport)).unwrap();
+        let open = || async {
+            let stream = if bidi {
+                session.open_bi().await?
+            } else {
+                session.open_uni().await?
+            };
+            Ok::<_, StreamError>(quic::SendStream::send_id(&stream))
+        };
+        let a = Arc::new(Signal::default());
+        let b = Arc::new(Signal::default());
+        let wa = Waker::from(a.clone());
+        let wb = Waker::from(b.clone());
+        let mut ca = Context::from_waker(&wa);
+        let mut cb = Context::from_waker(&wb);
+        let mut first = std::pin::pin!(open());
+        let mut second = std::pin::pin!(open());
+        assert!(first.as_mut().poll(&mut ca).is_pending());
+        assert!(second.as_mut().poll(&mut cb).is_pending());
+        for slot in opening.lock().unwrap().iter_mut() {
+            slot.take().unwrap().wake();
+        }
+        assert!(a.fired() && b.fired());
+        let first_id = ready(first).unwrap();
+        let second_id = ready(second).unwrap();
+        assert_ne!(first_id, second_id);
+    }
+}
+
+#[derive(Default)]
+struct Incoming {
+    stream: Option<MockStream>,
+    waiter: Option<Waker>,
+}
+
+impl Incoming {
+    fn deliver(&mut self, stream: MockStream) {
+        self.stream = Some(stream);
+        self.waiter.take().unwrap().wake();
+    }
+}
+
+type OpenWaiters = Arc<Mutex<Vec<Option<Waker>>>>;
+
+#[derive(Default)]
+struct MockConnection {
+    input: VecDeque<MockStream>,
+    next_uni_id: u64,
+    close_code: Option<Code>,
+    incoming: Arc<Mutex<Incoming>>,
+    opening: OpenWaiters,
+}
+
+impl quic::Connection<Bytes> for MockConnection {
     type RecvStream = MockStream;
-    type OpenStreams = Self;
+    type OpenStreams = MockOpener;
 
     fn poll_accept_recv(
         &mut self,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
+        let mut incoming = self.incoming.lock().unwrap();
+        if let Some(stream) = incoming.stream.take() {
+            return Poll::Ready(Ok(stream));
+        }
+        // As with Quinn's accept future, only the latest registration wins.
+        incoming.waiter = Some(cx.waker().clone());
         Poll::Pending
     }
 
@@ -187,21 +393,26 @@ impl<const N: usize> quic::Connection<Bytes> for MockConnection<N> {
         &mut self,
         _: &mut Context<'_>,
     ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
-        Poll::Ready(
-            self.input
-                .next()
-                .ok_or(ConnectionErrorIncoming::ApplicationClose {
-                    error_code: self.close_code.value(),
-                }),
-        )
+        if let Some(stream) = self.input.pop_front() {
+            Poll::Ready(Ok(stream))
+        } else if let Some(code) = self.close_code {
+            Poll::Ready(Err(ConnectionErrorIncoming::ApplicationClose {
+                error_code: code.value(),
+            }))
+        } else {
+            Poll::Pending
+        }
     }
 
-    fn opener(&self) -> Self {
-        unreachable!()
+    fn opener(&self) -> MockOpener {
+        MockOpener {
+            waiters: self.opening.clone(),
+            slot: None,
+        }
     }
 }
 
-impl<const N: usize> OpenStreams<Bytes> for MockConnection<N> {
+impl OpenStreams<Bytes> for MockConnection {
     type BidiStream = MockStream;
     type SendStream = MockStream;
 
@@ -216,12 +427,106 @@ impl<const N: usize> OpenStreams<Bytes> for MockConnection<N> {
         &mut self,
         _: &mut Context<'_>,
     ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
-        let id = self.next_uni_id;
+        let id = 3 + self.next_uni_id;
         self.next_uni_id += 4;
         Poll::Ready(Ok(MockStream { id, data: None }))
     }
 
     fn close(&mut self, _: Code, _: &[u8]) {}
+}
+
+// The underlying transport is shared. Each opener has one pending operation.
+struct MockOpener {
+    waiters: OpenWaiters,
+    slot: Option<usize>,
+}
+
+impl MockOpener {
+    fn poll_open(
+        &mut self,
+        cx: &mut Context<'_>,
+        base: u64,
+    ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+        let mut waiters = self.waiters.lock().unwrap();
+        let slot = *self.slot.get_or_insert_with(|| {
+            waiters.push(Some(cx.waker().clone()));
+            waiters.len() - 1
+        });
+        if let Some(waker) = &mut waiters[slot] {
+            waker.clone_from(cx.waker());
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(MockStream {
+            id: base + slot as u64 * 4,
+            data: None,
+        }))
+    }
+}
+
+impl OpenStreams<Bytes> for MockOpener {
+    type BidiStream = MockStream;
+    type SendStream = MockStream;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+        self.poll_open(cx, 1)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+        self.poll_open(cx, 15)
+    }
+
+    fn close(&mut self, _: Code, _: &[u8]) {}
+}
+
+impl quic_traits::DatagramConnectionExt<Bytes> for MockConnection {
+    type SendDatagramHandler = Self;
+    type RecvDatagramHandler = Self;
+
+    fn send_datagram_handler(&self) -> Self {
+        unreachable!()
+    }
+
+    fn recv_datagram_handler(&self) -> Self {
+        unreachable!()
+    }
+}
+
+impl quic_traits::SendDatagram<Bytes> for MockConnection {
+    fn send_datagram<T: Into<h3_datagram::datagram::EncodedDatagram<Bytes>>>(
+        &mut self,
+        _: T,
+    ) -> Result<(), quic_traits::SendDatagramErrorIncoming> {
+        unreachable!()
+    }
+}
+
+impl quic_traits::RecvDatagram for MockConnection {
+    type Buffer = Bytes;
+
+    fn poll_incoming_datagram(
+        &mut self,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<Bytes, ConnectionErrorIncoming>> {
+        unreachable!()
+    }
+}
+
+impl SendStreamUnframed<Bytes> for MockStream {
+    fn poll_send<D: Buf>(
+        &mut self,
+        _: &mut Context<'_>,
+        data: &mut D,
+    ) -> Poll<Result<usize, StreamErrorIncoming>> {
+        let n = data.remaining();
+        data.advance(n);
+        Poll::Ready(Ok(n))
+    }
 }
 
 struct MockStream {
@@ -236,6 +541,10 @@ impl quic::RecvStream for MockStream {
         &mut self,
         _: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+        // The control stream stays open after SETTINGS.
+        if self.id == 2 && self.data.is_none() {
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(self.data.take()))
     }
 
