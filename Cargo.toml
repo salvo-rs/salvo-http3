@@ -24,3 +24,8 @@ h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt
 h3-datagram = "0.0.3"
 h3-quinn = { version = "0.0.12", features = ["datagram"], optional = true }
 http = "1.6.0"
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
