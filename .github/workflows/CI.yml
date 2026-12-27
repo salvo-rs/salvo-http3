@@ -24,7 +24,11 @@ jobs:
       fail-fast: false
       matrix:
         rust: ['1.95.0', stable, beta]
-    runs-on: ubuntu-latest
+        os: [ubuntu-latest]
+        include:
+          - { rust: stable, os: windows-latest }
+          - { rust: stable, os: macos-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
@@ -40,13 +44,30 @@ jobs:
       - run: cargo +stable clippy --all-targets --all-features -- -D warnings
       - run: cargo +stable rustdoc --all-features -- -D warnings
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-audit
+        with:
+          tool: cargo-audit@0.22.2
+      # This library does not commit Cargo.lock.
+      - run: cargo generate-lockfile
+      - run: cargo audit --deny warnings
+
   ci-pass:
     name: CI is green
-    needs: [style, test, lint]
+    needs: [style, test, lint, audit]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.style.result }}" = success && test "${{ needs.test.result }}" = success && test "${{ needs.lint.result }}" = success
+      - run: |
+          test "${{ needs.style.result }}" = success
+          test "${{ needs.test.result }}" = success
+          test "${{ needs.lint.result }}" = success
+          test "${{ needs.audit.result }}" = success
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -62,7 +83,12 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           test "$GITHUB_REF_NAME" = "v$version"
+      # Recheck the exact resolution used by the locked release commands.
+      - uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-audit
+        with:
+          tool: cargo-audit@0.22.2
       - run: cargo generate-lockfile
+      - run: cargo audit --deny warnings
       - run: cargo test --locked --all-features
       - run: cargo publish --locked --dry-run
       - run: cargo publish --locked
