@@ -30,14 +30,19 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
     let cert = key.cert.der().clone();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let mut server_tls = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert],
             key.signing_key.serialize_der().try_into().unwrap(),
         )
         .unwrap();
-    let mut client_tls = rustls::ClientConfig::builder()
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
