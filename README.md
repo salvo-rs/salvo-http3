@@ -14,11 +14,11 @@ See [the original MIT notice](LICENSE-h3).
 
 ## Installation
 
-Version 0.8 requires Rust 1.95 or newer and uses edition 2024.
+Version 0.9 requires Rust 1.95 or newer and uses edition 2024.
 
 ```toml
 [dependencies]
-salvo-http3 = { version = "0.8", features = ["quinn"] }
+salvo-http3 = { version = "0.9", features = ["quinn"] }
 ```
 
 Omit the feature for a different QUIC backend. Applications using Salvo's
@@ -64,7 +64,7 @@ async fn accept_session(
 }
 ```
 
-## Driving the session
+## Driving the session and migrating from 0.8
 
 - Poll `session.closed()` alongside stream acceptance. It drains CONNECT DATA
   and reports the first terminal event to all waiters. The driver does not
