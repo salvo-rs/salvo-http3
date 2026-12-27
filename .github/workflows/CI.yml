@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --all-targets --no-default-features -- -D warnings
       - run: cargo +stable clippy --all-targets --all-features -- -D warnings
       - run: cargo +stable rustdoc --all-features -- -D warnings
 
@@ -62,6 +63,7 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           test "$GITHUB_REF_NAME" = "v$version"
       - run: cargo generate-lockfile
+      - run: cargo test --locked --all-features
       - run: cargo publish --locked --dry-run
       - run: cargo publish --locked
         env:

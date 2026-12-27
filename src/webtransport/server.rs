@@ -33,7 +33,23 @@ use super::stream::{BidiStream, RecvStream, SendStream};
 pub struct ConnectRequest(());
 
 impl ConnectRequest {
-    /// Check the method and the HTTP/3 extended CONNECT protocol.
+    /// Validate the extended CONNECT target before accepting the session.
+    pub fn from_request<T>(request: &Request<T>) -> Result<Self, StreamError> {
+        let uri = request.uri();
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS)
+            || uri.authority().is_none()
+            || !uri.path().starts_with('/')
+        {
+            return Err(StreamError::StreamError {
+                code: Code::H3_MESSAGE_ERROR,
+                reason: "expected an HTTPS WebTransport target with authority and path".into(),
+            });
+        }
+        Self::new(request.method(), request.extensions().get())
+    }
+
+    /// Check the method and protocol for callers that already validated the URI.
+    /// Prefer [Self::from_request] when the full request is available.
     pub fn new(method: &Method, protocol: Option<&Protocol>) -> Result<Self, StreamError> {
         if !Self::matches(method, protocol) {
             return Err(StreamError::StreamError {
@@ -169,6 +185,12 @@ where
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
     ) -> Result<Self, StreamError> {
+        if !stream.send_id().is_request() {
+            return Err(StreamError::StreamError {
+                code: Code::H3_MESSAGE_ERROR,
+                reason: "expected a client-initiated bidirectional stream".into(),
+            });
+        }
         let shared = conn.inner.shared.clone();
         // h3 returns owned defaults until it receives SETTINGS. The first
         // control frame must be SETTINGS. Even a pending poll can install
@@ -220,7 +242,7 @@ where
         let session_id = stream.send_id().into();
         Ok(Self {
             session_id,
-            incoming: IncomingStreams::new(conn),
+            incoming: IncomingStreams::new(conn, session_id),
             control: Mutex::new(Control {
                 stream,
                 closed: None,
@@ -429,11 +451,10 @@ impl AcceptWake {
     fn register(self: &Arc<Self>, slot: &mut Option<Arc<Waker>>, cx: &Context<'_>) -> Waker {
         if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
             let current = Arc::new(cx.waker().clone());
+            *slot = Some(Arc::clone(&current));
             let mut waiters = self.0.lock().unwrap();
             waiters.retain(|w| w.strong_count() != 0);
             waiters.push(Arc::downgrade(&current));
-            drop(waiters);
-            *slot = Some(current);
         }
         Waker::from(self.clone())
     }
@@ -461,6 +482,7 @@ type PendingBi<C, B> = Pin<Box<dyn Future<Output = BiResult<C, B>> + Send>>;
 /// requests are delivered to the caller along with labelled streams.
 pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
     conn: Mutex<Connection<C, B>>,
+    session_id: SessionId,
     wake: Arc<AcceptWake>,
     pending: Mutex<VecDeque<PendingBi<C, B>>>,
     limit: usize,
@@ -468,9 +490,10 @@ pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
 }
 
 impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
-    fn new(conn: Connection<C, B>) -> Self {
+    fn new(conn: Connection<C, B>, session_id: SessionId) -> Self {
         Self {
             conn: Mutex::new(conn),
+            session_id,
             wake: Arc::default(),
             pending: Mutex::default(),
             limit: 16,
@@ -538,7 +561,7 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
                 };
                 let resolver = conn.create_resolver(FrameStream::new(BufRecvStream::new(stream)));
                 drop(conn);
-                let mut task = Box::pin(resolve_bi(resolver, self.timeout));
+                let mut task = Box::pin(resolve_bi(resolver, self.timeout, self.session_id));
                 match task.as_mut().poll(cx) {
                     Poll::Pending => pending.push_back(task),
                     Poll::Ready(Ok(None)) => {}
@@ -555,18 +578,24 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
     }
 }
 
+const WT_SESSION_GONE: u64 = 0x170d7b68;
+
 async fn resolve_bi<C: quic::Connection<B>, B: Buf>(
     mut resolver: h3::server::RequestResolver<C, B>,
     timeout: Duration,
+    session_id: SessionId,
 ) -> BiResult<C, B> {
     let mut deadline = futures_timer::Delay::new(timeout);
     let mut resolve = std::pin::pin!(async move {
         let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
         if let Ok(Some(Frame::WebTransportStream(id))) = frame {
-            return Ok(Some(AcceptedBi::BidiStream(
-                id,
-                resolver.frame_stream.into_inner(),
-            )));
+            let mut stream = resolver.frame_stream.into_inner();
+            if id != session_id {
+                quic::RecvStream::stop_sending(&mut stream, WT_SESSION_GONE);
+                quic::SendStream::reset(&mut stream, WT_SESSION_GONE);
+                return Ok(None);
+            }
+            return Ok(Some(AcceptedBi::BidiStream(id, stream)));
         }
         let (req, mut resp) = resolver.accept_with_frame(frame)?.resolve().await?;
         if ConnectRequest::matches(req.method(), req.extensions().get()) {
@@ -643,8 +672,15 @@ where
         if streams.is_empty() {
             return Poll::Pending;
         }
+        let (id, mut stream) = streams.remove(0);
+        if id != this.incoming.session_id {
+            quic::RecvStream::stop_sending(&mut stream, WT_SESSION_GONE);
+            drop(conn);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         this.waiter = None;
-        Poll::Ready(Ok(Some(streams.remove(0))))
+        Poll::Ready(Ok(Some((id, stream))))
     }
 }
 
