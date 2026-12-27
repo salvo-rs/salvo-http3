@@ -110,6 +110,8 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 fn empty_stream_then_valid_stream_then_connection_close() {
     let session = SessionId::try_from(68).unwrap();
     let mut header: WriteBuf<&'static [u8]> = BidiStreamHeader::WebTransportBidi(session).into();
+    let mut owner: WriteBuf<&'static [u8]> =
+        BidiStreamHeader::WebTransportBidi(SessionId::try_from(64).unwrap()).into();
     let transport = MockConnection {
         input: [
             MockStream {
@@ -119,6 +121,11 @@ fn empty_stream_then_valid_stream_then_connection_close() {
             },
             MockStream {
                 id: 76,
+                data: Some(owner.copy_to_bytes(owner.remaining())),
+                gate: None,
+            },
+            MockStream {
+                id: 80,
                 data: Some(header.copy_to_bytes(header.remaining())),
                 gate: None,
             },
@@ -134,7 +141,7 @@ fn empty_stream_then_valid_stream_then_connection_close() {
             .build(transport),
     )
     .unwrap();
-    let incoming = IncomingStreams::new(conn);
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::StreamError {
@@ -148,7 +155,7 @@ fn empty_stream_then_valid_stream_then_connection_close() {
     assert_eq!(id, session);
     assert_eq!(
         quic::RecvStream::recv_id(&stream),
-        StreamId::try_from(76).unwrap()
+        StreamId::try_from(80).unwrap()
     );
     assert!(ready(incoming.accept_bi()).unwrap().is_none());
 }
@@ -160,7 +167,7 @@ fn abnormal_connection_close_is_an_error() {
         ..Default::default()
     };
     let conn = ready(h3::server::builder().send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn);
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::ConnectionError(_))
@@ -239,7 +246,7 @@ async fn handshake(
         .unwrap();
     let resolver = conn.accept().await.unwrap().unwrap();
     let (req, stream) = resolver.resolve_request().await?;
-    let upgrade = ConnectRequest::new(req.method(), req.extensions().get())?;
+    let upgrade = ConnectRequest::from_request(&req)?;
     WebTransportSession::accept(upgrade, stream, conn).await
 }
 
@@ -312,10 +319,13 @@ fn uni_accept_is_woken_regardless_of_poll_order_or_bi_cancellation() {
             assert!(uni.as_mut().poll(&mut ca).is_pending());
         }
         let mut bi = (!cancel).then_some(bi);
-        let [_, mut header] = headers();
+        let mut header: WriteBuf<&'static [u8]> =
+            UniStreamHeader::WebTransportUni(session.session_id()).into();
         input.lock().unwrap().deliver(MockStream {
             id: 6,
-            data: Some(header.copy_to_bytes(header.remaining())),
+            data: Some(Bytes::from(
+                [header.copy_to_bytes(header.remaining()).as_ref(), b"x"].concat(),
+            )),
             gate: None,
         });
         assert_eq!(b.fired(), !cancel);
@@ -326,7 +336,7 @@ fn uni_accept_is_woken_regardless_of_poll_order_or_bi_cancellation() {
         let Poll::Ready(Ok(Some((id, _)))) = uni.as_mut().poll(&mut ca) else {
             panic!("the uni accept was woken without its stream");
         };
-        assert_eq!(id, SessionId::try_from(68).unwrap());
+        assert_eq!(id, session.session_id());
     }
 }
 
@@ -627,6 +637,7 @@ impl quic::SendStream<Bytes> for MockStream {
         assert!(
             code == Code::H3_REQUEST_INCOMPLETE.value()
                 || code == Code::H3_REQUEST_CANCELLED.value()
+                || code == WT_SESSION_GONE
         );
     }
 
@@ -774,7 +785,7 @@ fn queued_uni_streams_keep_their_turn_under_continuous_arrivals() {
     let transport = configured_transport();
     let input = transport.incoming.clone();
     let conn = ready(server_builder(3).send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn);
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
     let mut bi = std::pin::pin!(incoming.accept_bi());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(bi.as_mut().poll(&mut cx).is_pending());
@@ -834,7 +845,7 @@ fn builder_advertises_one_session_and_limits_buffered_streams() {
         let _ = conn.inner.poll_accept_recv(&mut cx);
     }
     assert_eq!(conn.inner.accepted_streams_mut().wt_uni_streams.len(), 1);
-    let incoming = IncomingStreams::new(conn);
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
     let (_, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
     assert_eq!(
         quic::RecvStream::recv_id(&stream),
@@ -844,4 +855,53 @@ fn builder_advertises_one_session_and_limits_buffered_streams() {
         ready(incoming.accept_bi()),
         Ok(Some(AcceptedBi::Request(..)))
     ));
+}
+
+#[test]
+fn connect_requires_an_https_target() {
+    for (target, valid) in [
+        ("example.org:443", false),
+        ("/chat", false),
+        ("http://example.org/chat", false),
+        ("https://example.org/chat", true),
+    ] {
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .uri(target)
+            .extension(Protocol::WEB_TRANSPORT)
+            .body(())
+            .unwrap();
+        assert_eq!(ConnectRequest::from_request(&request).is_ok(), valid);
+    }
+}
+
+#[test]
+fn foreign_uni_stream_is_skipped_before_session_delivery() {
+    let transport = configured_transport();
+    let input = transport.incoming.clone();
+    let session = ready(handshake(transport)).unwrap();
+    let mut accept = std::pin::pin!(session.incoming().accept_uni());
+    for (id, owner) in [
+        (6, SessionId::try_from(68).unwrap()),
+        (10, session.session_id()),
+    ] {
+        let mut header: WriteBuf<&'static [u8]> = UniStreamHeader::WebTransportUni(owner).into();
+        input.lock().unwrap().deliver(MockStream {
+            id,
+            data: Some(Bytes::from(
+                [header.copy_to_bytes(header.remaining()).as_ref(), b"x"].concat(),
+            )),
+            gate: None,
+        });
+        let result = accept
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        if id == 6 {
+            assert!(result.is_pending());
+        } else {
+            assert!(
+                matches!(result, Poll::Ready(Ok(Some((found, _)))) if found == session.session_id())
+            );
+        }
+    }
 }

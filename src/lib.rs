@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(feature = "quinn", doc = include_str!("../README.md"))]
 #![cfg_attr(
     not(feature = "quinn"),
@@ -5,6 +6,7 @@
 )]
 
 pub use h3::*;
+pub use h3_datagram;
 
 pub mod webtransport;
 

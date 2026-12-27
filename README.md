@@ -9,6 +9,9 @@ This crate re-exports [h3](https://github.com/hyperium/h3) and adds a
 server-side WebTransport session driver. The optional `quinn` feature
 exposes the h3-quinn adapter as `salvo_http3::quinn`.
 
+The WebTransport implementation includes code from hyperium/h3.
+See [the original MIT notice](LICENSE-h3).
+
 ## Installation
 
 Version 0.8 requires Rust 1.95 or newer and uses edition 2024.
@@ -56,7 +59,7 @@ async fn accept_session(
     stream: server::RequestStream<quinn::BidiStream<Bytes>, Bytes>,
     connection: server::Connection<quinn::Connection, Bytes>,
 ) -> Result<WebTransportSession<quinn::Connection, Bytes>, StreamError> {
-    let upgrade = ConnectRequest::new(request.method(), request.extensions().get())?;
+    let upgrade = ConnectRequest::from_request(&request)?;
     WebTransportSession::accept(upgrade, stream, connection).await
 }
 ```
@@ -86,8 +89,7 @@ async fn accept_session(
 - Pass the validated upgrade to `WebTransportSession::accept`. Both
   `open_bi()` and `open_uni()` now use the active session ID automatically.
 - Receive streams through `session.incoming().accept_bi()` and
-  `session.incoming().accept_uni()`. Check incoming stream IDs against
-  `session.session_id()` before processing their payloads. Stream types are
+  `session.incoming().accept_uni()`. The dispatcher rejects streams for other session IDs. Stream types are
   aliases for h3 buffered streams.
 - Each connection supports one active session. A second WebTransport CONNECT
   receives HTTP 429. Handle regular requests through `AcceptedBi::Request`.
