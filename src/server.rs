@@ -9,8 +9,11 @@
 #![deny(missing_docs)]
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use h3::error::connection_error_creators::CloseStream;
@@ -29,6 +32,7 @@ use http::Request;
 const WEBTRANSPORT_UNI_STREAM_TYPE: u64 = 0x54;
 const MAX_EXTRA_PENDING_UNI: usize = 64;
 const CRITICAL_UNI_HEADROOM: usize = 4;
+const DEFAULT_UNI_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Create a builder of HTTP/3 server connections.
 pub fn builder() -> Builder {
@@ -40,6 +44,7 @@ pub struct Builder {
     inner: h3::server::Builder,
     enable_webtransport: bool,
     max_buffered_extension_streams: usize,
+    uni_header_timeout: Duration,
 }
 
 impl Builder {
@@ -48,6 +53,7 @@ impl Builder {
             inner: h3::server::builder(),
             enable_webtransport: false,
             max_buffered_extension_streams: usize::MAX,
+            uni_header_timeout: DEFAULT_UNI_HEADER_TIMEOUT,
         }
     }
 
@@ -55,6 +61,15 @@ impl Builder {
     pub fn max_buffered_extension_streams(&mut self, value: usize) -> &mut Self {
         self.max_buffered_extension_streams = value;
         self.inner.max_buffered_extension_streams(value);
+        self
+    }
+
+    /// Sets the maximum time an incoming unidirectional stream may spend delivering
+    /// its stream-type (and WebTransport session-ID) header before reading is aborted.
+    ///
+    /// Defaults to 5 seconds.
+    pub fn uni_header_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.uni_header_timeout = timeout;
         self
     }
 
@@ -107,6 +122,7 @@ impl Builder {
             conn,
             self.enable_webtransport,
             self.max_buffered_extension_streams,
+            self.uni_header_timeout,
         );
         let h3 = self.inner.build(adapter).await?;
         Ok(Connection { h3 })
@@ -274,6 +290,7 @@ where
     pub(crate) inner: C,
     enable_webtransport: bool,
     max_buffered_extension_streams: usize,
+    uni_header_timeout: Duration,
     pending_uni: VecDeque<PendingUni<C::RecvStream, B>>,
     pub(crate) wt_uni_streams: VecDeque<(SessionId, BufRecvStream<C::RecvStream, B>)>,
 }
@@ -283,20 +300,55 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
-    fn new(inner: C, enable_webtransport: bool, max_buffered_extension_streams: usize) -> Self {
+    fn new(
+        inner: C,
+        enable_webtransport: bool,
+        max_buffered_extension_streams: usize,
+        uni_header_timeout: Duration,
+    ) -> Self {
         Self {
             inner,
             enable_webtransport,
             max_buffered_extension_streams,
+            uni_header_timeout,
             pending_uni: VecDeque::new(),
             wt_uni_streams: VecDeque::new(),
         }
     }
 
-    fn pending_limit(&self) -> usize {
+    /// Maximum number of incomplete unidirectional streams that have already
+    /// revealed a multi-byte (non-critical) stream type or `0x54` extension type.
+    ///
+    /// Critical HTTP/3 peer unidirectional streams (`0x00` Control, `0x02` QPACK
+    /// Encoder, `0x03` QPACK Decoder) all use 1-byte varints (`< 0x40`) and
+    /// resolve immediately on their first byte, so keeping `CRITICAL_UNI_HEADROOM`
+    /// exclusively for 0-byte unclassified streams prevents stalled extension
+    /// headers from ever consuming critical-stream headroom.
+    fn non_critical_pending_limit(&self) -> usize {
         self.max_buffered_extension_streams
-            .min(MAX_EXTRA_PENDING_UNI)
+            .clamp(1, MAX_EXTRA_PENDING_UNI)
+    }
+
+    fn pending_limit(&self) -> usize {
+        self.non_critical_pending_limit()
             .saturating_add(CRITICAL_UNI_HEADROOM)
+    }
+
+    fn known_non_critical_count(&self) -> usize {
+        self.pending_uni
+            .iter()
+            .filter(|pending| pending.is_known_non_critical())
+            .count()
+    }
+
+    fn retain_or_reject_pending(&mut self, mut pending: PendingUni<C::RecvStream, B>) {
+        if pending.is_known_non_critical()
+            && self.known_non_critical_count() >= self.non_critical_pending_limit()
+        {
+            pending.reject_excess();
+        } else {
+            self.pending_uni.push_back(pending);
+        }
     }
 
     fn handle_resolved(
@@ -369,7 +421,7 @@ where
                 break;
             };
             match pending.poll_resolve(cx, self.enable_webtransport) {
-                Poll::Pending => self.pending_uni.push_back(pending),
+                Poll::Pending => self.retain_or_reject_pending(pending),
                 Poll::Ready(Err(PendingUniEnd::Closed)) => {}
                 Poll::Ready(Err(PendingUniEnd::ConnectionError(err))) => {
                     return Poll::Ready(Err(err));
@@ -382,15 +434,21 @@ where
             }
         }
 
+        let mut accept_budget = self.pending_limit().saturating_mul(2).max(16);
         while self.pending_uni.len() < self.pending_limit() {
+            if accept_budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            accept_budget -= 1;
             let raw = match self.inner.poll_accept_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(raw)) => raw,
             };
-            let mut pending = PendingUni::new(raw);
+            let mut pending = PendingUni::new(raw, self.uni_header_timeout);
             match pending.poll_resolve(cx, self.enable_webtransport) {
-                Poll::Pending => self.pending_uni.push_back(pending),
+                Poll::Pending => self.retain_or_reject_pending(pending),
                 Poll::Ready(Err(PendingUniEnd::Closed)) => {}
                 Poll::Ready(Err(PendingUniEnd::ConnectionError(err))) => {
                     return Poll::Ready(Err(err));
@@ -476,6 +534,7 @@ enum PendingUniEnd {
 
 struct PendingUni<S, B> {
     stream: Option<BufRecvStream<S, B>>,
+    deadline: futures_timer::Delay,
     raw_type: [u8; VarInt::MAX_SIZE],
     raw_type_len: usize,
     stream_type: Option<u64>,
@@ -484,9 +543,10 @@ struct PendingUni<S, B> {
 }
 
 impl<S: quic::RecvStream, B> PendingUni<S, B> {
-    fn new(stream: S) -> Self {
+    fn new(stream: S, timeout: Duration) -> Self {
         Self {
             stream: Some(BufRecvStream::new(stream)),
+            deadline: futures_timer::Delay::new(timeout),
             raw_type: [0; VarInt::MAX_SIZE],
             raw_type_len: 0,
             stream_type: None,
@@ -495,20 +555,50 @@ impl<S: quic::RecvStream, B> PendingUni<S, B> {
         }
     }
 
+    /// Once at least 1 byte has been read and the stream is still pending, its
+    /// stream type is guaranteed to be a multi-byte varint (`>= 64`) or `0x54`,
+    /// so it cannot be an HTTP/3 critical stream (`0x00`, `0x02`, `0x03`).
+    fn is_known_non_critical(&self) -> bool {
+        self.stream_type.is_some() || self.raw_type_len > 0
+    }
+
+    fn reject_excess(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            let code = if self.stream_type == Some(WEBTRANSPORT_UNI_STREAM_TYPE) {
+                Code::H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED.value()
+            } else {
+                Code::H3_STREAM_CREATION_ERROR.value()
+            };
+            quic::RecvStream::stop_sending(&mut stream, code);
+        }
+    }
+
+    fn check_deadline<T>(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, PendingUniEnd>> {
+        if Pin::new(&mut self.deadline).poll(cx).is_ready() {
+            if let Some(mut stream) = self.stream.take() {
+                quic::RecvStream::stop_sending(&mut stream, Code::H3_STREAM_CREATION_ERROR.value());
+            }
+            Poll::Ready(Err(PendingUniEnd::Closed))
+        } else {
+            Poll::Pending
+        }
+    }
+
     fn poll_resolve(
         &mut self,
         cx: &mut Context<'_>,
         enable_webtransport: bool,
     ) -> Poll<Result<ResolvedUni<S, B>, PendingUniEnd>> {
-        let Some(stream) = self.stream.as_mut() else {
+        if self.stream.is_none() {
             return Poll::Ready(Err(PendingUniEnd::Closed));
-        };
+        }
 
         let ty = match self.stream_type {
             Some(ty) => ty,
             None => {
+                let stream = self.stream.as_mut().expect("checked Some above");
                 match poll_stream_varint(stream, &mut self.raw_type, &mut self.raw_type_len, cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => return self.check_deadline(cx),
                     Poll::Ready(Err(end)) => return Poll::Ready(Err(end)),
                     Poll::Ready(Ok(ty)) => {
                         self.stream_type = Some(ty);
@@ -532,10 +622,13 @@ impl<S: quic::RecvStream, B> PendingUni<S, B> {
             return Poll::Ready(Ok(ResolvedUni::UnsupportedWebTransport(stream)));
         }
 
-        let raw_id = match poll_stream_varint(stream, &mut self.raw_id, &mut self.raw_id_len, cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(end)) => return Poll::Ready(Err(end)),
-            Poll::Ready(Ok(id)) => id,
+        let raw_id = {
+            let stream = self.stream.as_mut().expect("checked Some above");
+            match poll_stream_varint(stream, &mut self.raw_id, &mut self.raw_id_len, cx) {
+                Poll::Pending => return self.check_deadline(cx),
+                Poll::Ready(Err(end)) => return Poll::Ready(Err(end)),
+                Poll::Ready(Ok(id)) => id,
+            }
         };
 
         let stream = self.stream.take().expect("checked Some above");

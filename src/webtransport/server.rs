@@ -128,20 +128,33 @@ pub enum SessionClose {
     StreamError,
 }
 
-struct Control<S, B> {
-    stream: Option<RequestStream<S, B>>,
+/// Split send and receive halves of an accepted WebTransport `CONNECT` stream.
+pub type SplitConnectStream<S, B> = (
+    RequestStream<<S as quic::BidiStream<B>>::SendStream, B>,
+    RequestStream<<S as quic::BidiStream<B>>::RecvStream, B>,
+);
+
+type ConnectSendStream<C, B> =
+    RequestStream<<<C as OpenStreams<B>>::BidiStream as quic::BidiStream<B>>::SendStream, B>;
+type ConnectRecvStream<C, B> =
+    RequestStream<<<C as OpenStreams<B>>::BidiStream as quic::BidiStream<B>>::RecvStream, B>;
+
+struct Control<R> {
+    recv_stream: R,
     sending: bool,
+    pending_stop_stream: Option<Code>,
     draining: bool,
     close_capsule: Option<(u32, String)>,
     closed: Option<SessionClose>,
     parser: CapsuleParser,
 }
 
-impl<S, B> Control<S, B> {
-    fn new(stream: RequestStream<S, B>) -> Self {
+impl<R> Control<R> {
+    fn new(recv_stream: R) -> Self {
         Self {
-            stream: Some(stream),
+            recv_stream,
             sending: false,
+            pending_stop_stream: None,
             draining: false,
             close_capsule: None,
             closed: None,
@@ -158,6 +171,7 @@ impl<S, B> Control<S, B> {
 pub struct WebTransportSession<C, B>
 where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {
@@ -166,7 +180,8 @@ where
     connect_id: StreamId,
     /// The underlying HTTP/3 connection
     incoming: IncomingStreams<C, B>,
-    control: Mutex<Control<C::BidiStream, B>>,
+    control: Mutex<Control<ConnectRecvStream<C, B>>>,
+    control_send: Mutex<Option<ConnectSendStream<C, B>>>,
     close_wake: Arc<AcceptWake>,
     /// Shared State
     ///
@@ -178,6 +193,7 @@ where
 impl<C, B> ConnectionState for WebTransportSession<C, B>
 where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {
@@ -190,21 +206,31 @@ impl<C, B> WebTransportSession<C, B>
 where
     Connection<C, B>: HandleDatagramsExt<C, B>,
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     B: Buf,
 {
-    /// Split the session into the underlying connection and stream. This drops
-    /// any pending first-frame resolutions or upgrade rejections.
+    /// Split the session into the underlying connection and split `CONNECT` stream
+    /// halves. This drops any pending first-frame resolutions or upgrade rejections.
     #[allow(clippy::type_complexity)]
-    pub fn split(self) -> (Mutex<Connection<C, B>>, RequestStream<C::BidiStream, B>) {
+    pub fn split(
+        self,
+    ) -> (
+        Mutex<Connection<C, B>>,
+        SplitConnectStream<C::BidiStream, B>,
+    ) {
         let WebTransportSession {
-            incoming, control, ..
+            incoming,
+            control,
+            control_send,
+            ..
         } = self;
 
         let control = control.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let stream = control
-            .stream
+        let send_stream = control_send
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
             .expect("exclusive ownership of WebTransportSession implies no active capsule send");
-        (incoming.conn, stream)
+        (incoming.conn, (send_stream, control.recv_stream))
     }
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
@@ -272,12 +298,14 @@ where
         )
         .await?;
 
+        let (send_stream, recv_stream) = stream.split();
         let session_id = connect_id.into();
         Ok(Self {
             session_id,
             connect_id,
             incoming: IncomingStreams::new(conn, session_id, shared.clone()),
-            control: Mutex::new(Control::new(stream)),
+            control: Mutex::new(Control::new(recv_stream)),
+            control_send: Mutex::new(Some(send_stream)),
             close_wake: Arc::default(),
             shared,
         })
@@ -345,12 +373,23 @@ where
         }
     }
 
+    fn stop_send_if_idle(&self, code: Code) {
+        let mut send_guard = match self.control_send.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(send_stream) = send_guard.as_mut() {
+            send_stream.stop_stream(code);
+        }
+    }
+
     fn poll_control_recv(
         &self,
         waiter: &mut Option<Arc<Waker>>,
         cx: &mut Context<'_>,
     ) -> Poll<SessionClose> {
         let wake = self.close_wake.register(waiter, cx);
+        let mut stop_send = None;
         let mut control = match self.control.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -358,15 +397,19 @@ where
                 let reason = match guard.closed {
                     Some(reason) => reason,
                     None => {
-                        if let Some(stream) = guard.stream.as_mut() {
-                            stream.stop_sending(Code::H3_INTERNAL_ERROR);
-                            stream.stop_stream(Code::H3_INTERNAL_ERROR);
-                        }
+                        guard.recv_stream.stop_sending(Code::H3_INTERNAL_ERROR);
+                        guard
+                            .pending_stop_stream
+                            .get_or_insert(Code::H3_INTERNAL_ERROR);
+                        stop_send = Some(Code::H3_INTERNAL_ERROR);
                         guard.closed = Some(SessionClose::StreamError);
                         SessionClose::StreamError
                     }
                 };
                 drop(guard);
+                if let Some(code) = stop_send {
+                    self.stop_send_if_idle(code);
+                }
                 wake.wake();
                 return Poll::Ready(reason);
             }
@@ -374,59 +417,86 @@ where
         if let Some(reason) = control.closed {
             return Poll::Ready(reason);
         }
-        let Some(mut stream) = control.stream.take() else {
-            // An outgoing capsule write is briefly in flight; close_wake will
-            // fire as soon as the stream is restored.
-            return Poll::Pending;
-        };
 
         let mut saw_drain = false;
-        let poll_result = stream.poll_recv_data(&mut Context::from_waker(&wake));
-        let outcome = match poll_result {
-            Poll::Pending => {
-                control.stream = Some(stream);
+        let mut newly_draining = false;
+        let mut steps = 32usize;
+        let outcome = loop {
+            if steps == 0 {
+                if newly_draining {
+                    drop(control);
+                    wake.wake();
+                } else {
+                    drop(control);
+                }
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            Poll::Ready(Ok(Some(mut chunk))) => {
-                match control.parser.feed(&mut chunk, &mut saw_drain) {
-                    Ok(()) => {
-                        if saw_drain {
-                            control.draining = true;
-                        }
-                        control.stream = Some(stream);
+            steps -= 1;
+
+            match control
+                .recv_stream
+                .poll_recv_data(&mut Context::from_waker(&wake))
+            {
+                Poll::Pending => {
+                    if newly_draining {
                         drop(control);
                         wake.wake();
-                        return Poll::Pending;
                     }
-                    Err(()) => {
-                        stream.stop_sending(Code::H3_MESSAGE_ERROR);
-                        stream.stop_stream(Code::H3_MESSAGE_ERROR);
-                        SessionClose::StreamError
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(Some(mut chunk))) => {
+                    match control.parser.feed(&mut chunk, &mut saw_drain) {
+                        Ok(()) => {
+                            if saw_drain && !control.draining {
+                                control.draining = true;
+                                newly_draining = true;
+                            }
+                        }
+                        Err(()) => {
+                            control.recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                            control
+                                .pending_stop_stream
+                                .get_or_insert(Code::H3_MESSAGE_ERROR);
+                            stop_send = Some(Code::H3_MESSAGE_ERROR);
+                            break SessionClose::StreamError;
+                        }
                     }
                 }
+                Poll::Ready(Ok(None)) => {
+                    break match control.parser.finish() {
+                        Ok(close_capsule) => {
+                            control.close_capsule = close_capsule;
+                            SessionClose::EndOfStream
+                        }
+                        Err(()) => {
+                            control.recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                            control
+                                .pending_stop_stream
+                                .get_or_insert(Code::H3_MESSAGE_ERROR);
+                            stop_send = Some(Code::H3_MESSAGE_ERROR);
+                            SessionClose::StreamError
+                        }
+                    };
+                }
+                Poll::Ready(Err(StreamError::RemoteTerminate { code })) => {
+                    break SessionClose::Reset(code);
+                }
+                Poll::Ready(Err(StreamError::ConnectionError(_))) => {
+                    break SessionClose::ConnectionError;
+                }
+                Poll::Ready(Err(_)) => break SessionClose::StreamError,
             }
-            Poll::Ready(Ok(None)) => match control.parser.finish() {
-                Ok(close_capsule) => {
-                    control.close_capsule = close_capsule;
-                    SessionClose::EndOfStream
-                }
-                Err(()) => {
-                    stream.stop_sending(Code::H3_MESSAGE_ERROR);
-                    stream.stop_stream(Code::H3_MESSAGE_ERROR);
-                    SessionClose::StreamError
-                }
-            },
-            Poll::Ready(Err(StreamError::RemoteTerminate { code })) => SessionClose::Reset(code),
-            Poll::Ready(Err(StreamError::ConnectionError(_))) => SessionClose::ConnectionError,
-            Poll::Ready(Err(_)) => SessionClose::StreamError,
         };
 
         if saw_drain {
             control.draining = true;
         }
-        control.stream = Some(stream);
         control.closed = Some(outcome);
         drop(control);
+        if let Some(code) = stop_send {
+            self.stop_send_if_idle(code);
+        }
         wake.wake();
         Poll::Ready(outcome)
     }
@@ -456,7 +526,7 @@ where
 
     async fn send_capsule_frame(&self, frame_data: B, finish: bool) -> Result<(), StreamError> {
         let mut waiter = None;
-        let stream = poll_fn(|cx| {
+        let send_stream = poll_fn(|cx| {
             let _ = self.close_wake.register(&mut waiter, cx);
             let mut control = self.control.lock().map_err(|_| poisoned_stream_error())?;
             if let Some(reason) = control.closed {
@@ -465,25 +535,40 @@ where
             if control.sending {
                 return Poll::Pending;
             }
-            let Some(stream) = control.stream.take() else {
-                return Poll::Pending;
-            };
             control.sending = true;
-            if !finish {
+            let newly_draining = if !finish && !control.draining {
                 control.draining = true;
+                true
+            } else {
+                false
+            };
+            drop(control);
+
+            let send_stream = match self.control_send.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => None,
+            };
+            let Some(send_stream) = send_stream else {
+                if let Ok(mut control) = self.control.lock() {
+                    control.sending = false;
+                }
+                return Poll::Ready(Err(poisoned_stream_error()));
+            };
+            if newly_draining {
+                self.close_wake.wake_by_ref();
             }
-            Poll::Ready(Ok(stream))
+            Poll::Ready(Ok(send_stream))
         })
         .await?;
 
-        let mut guard = RestoreControlStream {
+        let mut guard = RestoreControlSend {
             session: self,
-            stream: Some(stream),
+            stream: Some(send_stream),
             finish_close: false,
         };
 
         let result = {
-            let stream = guard.stream.as_mut().expect("stream checked out");
+            let stream = guard.stream.as_mut().expect("send stream checked out");
             let mut send_fut = std::pin::pin!(async {
                 stream.send_data(frame_data).await?;
                 if finish {
@@ -491,16 +576,10 @@ where
                 }
                 Ok::<(), StreamError>(())
             });
-            let mut abort_waiter = None;
+            let mut recv_waiter = None;
             poll_fn(|cx| {
-                let _ = self.close_wake.register(&mut abort_waiter, cx);
-                match self.control.lock() {
-                    Ok(control) => {
-                        if let Some(reason) = control.closed {
-                            return Poll::Ready(Err(session_ended(reason)));
-                        }
-                    }
-                    Err(_) => return Poll::Ready(Err(poisoned_stream_error())),
+                if let Poll::Ready(reason) = self.poll_control_recv(&mut recv_waiter, cx) {
+                    return Poll::Ready(Err(session_ended(reason)));
                 }
                 send_fut.as_mut().poll(cx)
             })
@@ -517,17 +596,23 @@ where
     /// Abort this CONNECT stream locally. Existing application streams remain
     /// owned by the caller. This does not shut down the HTTP/3 connection.
     pub fn close(&self) {
-        let mut control = match self.control.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if control.closed.is_none() {
-            control.closed = Some(SessionClose::Local);
-            if let Some(stream) = control.stream.as_mut() {
-                stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+        let mut should_stop_send = false;
+        {
+            let mut control = match self.control.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if control.closed.is_none() {
+                control.closed = Some(SessionClose::Local);
+                control.recv_stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                control
+                    .pending_stop_stream
+                    .get_or_insert(Code::H3_REQUEST_CANCELLED);
+                should_stop_send = true;
             }
-            drop(control);
+        }
+        if should_stop_send {
+            self.stop_send_if_idle(Code::H3_REQUEST_CANCELLED);
             self.close_wake.wake_by_ref();
         }
     }
@@ -636,43 +721,58 @@ where
     }
 }
 
-struct RestoreControlStream<'a, C, B>
+struct RestoreControlSend<'a, C, B>
 where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {
     session: &'a WebTransportSession<C, B>,
-    stream: Option<RequestStream<C::BidiStream, B>>,
+    stream: Option<ConnectSendStream<C, B>>,
     finish_close: bool,
 }
 
-impl<C, B> Drop for RestoreControlStream<'_, C, B>
+impl<C, B> Drop for RestoreControlSend<'_, C, B>
 where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {
     fn drop(&mut self) {
-        let Some(mut stream) = self.stream.take() else {
+        let Some(mut send_stream) = self.stream.take() else {
             return;
         };
-        let mut control = match self.session.control.lock() {
+        let stop_code = {
+            let mut control = match self.session.control.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            control.sending = false;
+            if self.finish_close {
+                control.recv_stream.stop_sending(Code::H3_NO_ERROR);
+                if control.closed.is_none() {
+                    control.closed = Some(SessionClose::Local);
+                }
+                None
+            } else if let Some(code) = control.pending_stop_stream.take() {
+                Some(code)
+            } else if control.closed.is_some() {
+                Some(Code::H3_REQUEST_CANCELLED)
+            } else {
+                None
+            }
+        };
+        if let Some(code) = stop_code {
+            send_stream.stop_stream(code);
+        }
+        let mut send_guard = match self.session.control_send.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        control.sending = false;
-        if self.finish_close {
-            stream.stop_sending(Code::H3_NO_ERROR);
-            if control.closed.is_none() {
-                control.closed = Some(SessionClose::Local);
-            }
-        } else if control.closed == Some(SessionClose::Local) {
-            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-            stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-        }
-        control.stream = Some(stream);
-        drop(control);
+        *send_guard = Some(send_stream);
+        drop(send_guard);
         self.session.close_wake.wake_by_ref();
     }
 }
@@ -681,6 +781,7 @@ impl<C, B> CloseStream for WebTransportSession<C, B>
 where
     Connection<C, B>: HandleDatagramsExt<C, B>,
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     B: Buf,
 {
 }

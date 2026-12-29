@@ -14,6 +14,7 @@ use crate::server::Connection;
 impl<C, B> WebTransportSession<C, B>
 where
     C: quic::Connection<B> + DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {

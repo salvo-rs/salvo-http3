@@ -530,7 +530,7 @@ async fn salvo_server_builder_and_session_split_preserve_connection_types() {
         let (restored_conn, connect_stream) = session.split();
         let restored_conn: Mutex<salvo_http3::server::Connection<h3_quinn::Connection, Bytes>> =
             restored_conn;
-        let _connect_stream: salvo_http3::server::RequestStream<
+        let _connect_stream: salvo_http3::webtransport::server::SplitConnectStream<
             h3_quinn::BidiStream<Bytes>,
             Bytes,
         > = connect_stream;
@@ -539,4 +539,99 @@ async fn salvo_server_builder_and_session_split_preserve_connection_types() {
     })
     .await
     .expect("salvo API contract check stalled");
+}
+
+#[tokio::test]
+async fn stalled_zero_byte_uni_streams_expire_without_blocking_settings_over_quinn() {
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+
+        let mut builder = server_builder(2);
+        builder.uni_header_timeout(Duration::from_millis(60));
+        let mut conn = builder
+            .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        // Peer opens `pending_limit()` (2 + 4 = 6) unidirectional streams and
+        // sends 1 byte? Wait: in QUIC (RFC 9000), a peer-opened stream is not
+        // transmitted on the wire until either >= 1 byte or FIN or MAX_STREAM_DATA/
+        // STREAM frame is sent! Let's test BOTH:
+        // - 6 streams sending a 1-byte incomplete varint prefix `0x40` (stalled mid-type) followed
+        //   by SETTINGS and CONNECT + WebTransport uni!
+        let mut stalled_streams = Vec::new();
+        for _ in 0..8 {
+            let mut s = peer.open_uni().await.unwrap();
+            s.write_all(b"\x40").await.unwrap();
+            stalled_streams.push(s);
+        }
+
+        // Now open the HTTP/3 control stream (SETTINGS) and WebTransport CONNECT!
+        let mut settings = Settings::default();
+        for id in [
+            SettingId::ENABLE_CONNECT_PROTOCOL,
+            SettingId::H3_DATAGRAM,
+            SettingId::ENABLE_WEBTRANSPORT,
+            SettingId::WEBTRANSPORT_MAX_SESSIONS,
+        ] {
+            settings.insert(id, 1).unwrap();
+        }
+        let mut wire = vec![0];
+        wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&wire).await.unwrap();
+
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Protocol::WEB_TRANSPORT);
+        let headers = Header::request(
+            Method::CONNECT,
+            "https://localhost/session".parse().unwrap(),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        wire.clear();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut request, _response) = peer.open_bi().await.unwrap();
+        request.write_all(&wire).await.unwrap();
+
+        let resolver = conn.accept().await.unwrap().unwrap();
+        let (head, stream) = resolver.resolve_request().await.unwrap();
+        let upgrade = ConnectRequest::from_request(&head).unwrap();
+        let session = WebTransportSession::accept(upgrade, stream, conn)
+            .await
+            .unwrap();
+
+        // Let `uni_header_timeout` (60ms) elapse for the 2 retained `0x40`
+        // streams, then send a valid WebTransport uni stream; `accept_uni`
+        // sweeps the expired pending slots (`STOP_SENDING`) and delivers `wt_uni`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut wt_uni = peer.open_uni().await.unwrap();
+        wt_uni.write_all(b"\x40\x54\x00ok").await.unwrap();
+        wt_uni.finish().unwrap();
+
+        let (sid, mut recv_uni) = session.incoming().accept_uni().await.unwrap().unwrap();
+        assert_eq!(sid, SessionId::try_from(0).unwrap());
+        let mut payload = Vec::new();
+        recv_uni.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"ok");
+
+        for s in &mut stalled_streams {
+            assert!(s.stopped().await.unwrap().is_some());
+        }
+
+        request.finish().unwrap();
+        assert_eq!(session.closed().await, SessionClose::EndOfStream);
+    })
+    .await
+    .expect("stalled uni header timeout test over quinn hung");
 }
