@@ -135,13 +135,14 @@ fn empty_stream_then_valid_stream_then_connection_close() {
         ..Default::default()
     };
     let conn = ready(
-        h3::server::builder()
+        crate::server::builder()
             .enable_webtransport(true)
             .send_grease(false)
             .build(transport),
     )
     .unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::StreamError {
@@ -166,8 +167,9 @@ fn abnormal_connection_close_is_an_error() {
         close_code: Some(Code::H3_INTERNAL_ERROR),
         ..Default::default()
     };
-    let conn = ready(h3::server::builder().send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let conn = ready(crate::server::builder().send_grease(false).build(transport)).unwrap();
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::ConnectionError(_))
@@ -637,6 +639,8 @@ impl quic::SendStream<Bytes> for MockStream {
         assert!(
             code == Code::H3_REQUEST_INCOMPLETE.value()
                 || code == Code::H3_REQUEST_CANCELLED.value()
+                || code == Code::H3_MESSAGE_ERROR.value()
+                || code == Code::H3_INTERNAL_ERROR.value()
                 || code == WT_SESSION_GONE
         );
     }
@@ -670,11 +674,19 @@ fn pending_headers_survive_cancellation_and_do_not_hold_up_requests() {
                 .is_pending()
         );
     }
-    incoming.conn.lock().unwrap().inner.conn.input.extend([
-        http_stream(8, false),
-        http_stream(12, true), // 429 finish waits for transport credit
-        http_stream(16, false),
-    ]);
+    incoming
+        .conn
+        .lock()
+        .unwrap()
+        .inner
+        .conn
+        .inner
+        .input
+        .extend([
+            http_stream(8, false),
+            http_stream(12, true), // 429 finish waits for transport credit
+            http_stream(16, false),
+        ]);
     for id in [8, 16, 4] {
         if id == 4 {
             gate.lock().unwrap().release();
@@ -701,7 +713,10 @@ fn pending_work_is_bounded_and_timeout_releases_its_slot() {
     let mut cx = Context::from_waker(&waker);
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert_eq!(incoming.pending.lock().unwrap().len(), 1);
-    assert_eq!(incoming.conn.lock().unwrap().inner.conn.input.len(), 1);
+    assert_eq!(
+        incoming.conn.lock().unwrap().inner.conn.inner.input.len(),
+        1
+    );
     let start = std::time::Instant::now();
     loop {
         std::thread::park_timeout(Duration::from_millis(250));
@@ -785,7 +800,8 @@ fn queued_uni_streams_keep_their_turn_under_continuous_arrivals() {
     let transport = configured_transport();
     let input = transport.incoming.clone();
     let conn = ready(server_builder(3).send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     let mut bi = std::pin::pin!(incoming.accept_bi());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(bi.as_mut().poll(&mut cx).is_pending());
@@ -834,6 +850,7 @@ fn builder_advertises_one_session_and_limits_buffered_streams() {
         let [_, mut header] = headers();
         conn.inner
             .conn
+            .inner
             .incoming
             .lock()
             .unwrap()
@@ -844,8 +861,9 @@ fn builder_advertises_one_session_and_limits_buffered_streams() {
             });
         let _ = conn.inner.poll_accept_recv(&mut cx);
     }
-    assert_eq!(conn.inner.accepted_streams_mut().wt_uni_streams.len(), 1);
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    assert_eq!(conn.wt_uni_streams().len(), 1);
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     let (_, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
     assert_eq!(
         quic::RecvStream::recv_id(&stream),
@@ -904,4 +922,339 @@ fn foreign_uni_stream_is_skipped_before_session_delivery() {
             );
         }
     }
+}
+
+#[test]
+fn one_byte_session_id_empty_uni_stream_is_delivered() {
+    let transport = configured_transport();
+    let input = transport.incoming.clone();
+    let session = ready(handshake(transport)).unwrap();
+    assert_eq!(session.session_id(), SessionId::try_from(0).unwrap());
+
+    // Stream type 0x54 (two-byte varint 0x40, 0x54) + 1-byte session ID 0x00 + immediate FIN.
+    input.lock().unwrap().deliver(MockStream {
+        id: 6,
+        data: Some(Bytes::from_static(b"\x40\x54\x00")),
+        gate: None,
+    });
+
+    let (id, mut stream) = ready(session.incoming().accept_uni()).unwrap().unwrap();
+    assert_eq!(id, SessionId::try_from(0).unwrap());
+    assert_eq!(
+        quic::RecvStream::recv_id(&stream),
+        StreamId::try_from(6).unwrap()
+    );
+    assert!(matches!(
+        quic::RecvStream::poll_data(&mut stream, &mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(None))
+    ));
+}
+
+#[test]
+fn fragmented_one_byte_session_id_uni_stream_resolves_across_chunks() {
+    struct ChunkedStream {
+        id: u64,
+        chunks: VecDeque<Bytes>,
+        eos: bool,
+    }
+
+    impl quic::RecvStream for ChunkedStream {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                return Poll::Ready(Ok(Some(chunk)));
+            }
+            if self.eos {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn stop_sending(&mut self, _: u64) {}
+
+        fn recv_id(&self) -> StreamId {
+            StreamId::try_from(self.id).unwrap()
+        }
+    }
+
+    struct ChunkedConn(VecDeque<ChunkedStream>);
+
+    impl OpenStreams<Bytes> for ChunkedConn {
+        type BidiStream = MockStream;
+        type SendStream = MockStream;
+
+        fn poll_open_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Pending
+        }
+
+        fn poll_open_send(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Ready(Ok(MockStream {
+                id: 3,
+                data: None,
+                gate: None,
+            }))
+        }
+
+        fn close(&mut self, _: Code, _: &[u8]) {}
+    }
+
+    impl quic::Connection<Bytes> for ChunkedConn {
+        type RecvStream = ChunkedStream;
+        type OpenStreams = Self;
+
+        fn poll_accept_recv(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<ChunkedStream, ConnectionErrorIncoming>> {
+            match self.0.pop_front() {
+                Some(s) => Poll::Ready(Ok(s)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_accept_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
+            Poll::Pending
+        }
+
+        fn opener(&self) -> Self {
+            Self(VecDeque::new())
+        }
+    }
+
+    // First stream has header split 1 byte at a time ([0x40], [0x54], [0x04]) and immediate FIN;
+    // second stream has [0x40, 0x54, 0x3f] (session 63, max 1-byte varint) while still open!
+    let streams = VecDeque::from([
+        ChunkedStream {
+            id: 6,
+            chunks: VecDeque::from([
+                Bytes::from_static(b"\x40"),
+                Bytes::from_static(b"\x54"),
+                Bytes::from_static(b"\x04"),
+            ]),
+            eos: true,
+        },
+        ChunkedStream {
+            id: 10,
+            chunks: VecDeque::from([Bytes::from_static(b"\x40\x54\x3f")]),
+            eos: false,
+        },
+    ]);
+
+    let mut conn = ready(
+        server_builder(8)
+            .send_grease(false)
+            .build(ChunkedConn(streams)),
+    )
+    .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(conn.inner.poll_accept_recv(&mut cx).is_ok());
+    assert_eq!(conn.wt_uni_streams().len(), 2);
+
+    let (first_id, mut first) = conn.wt_uni_streams_mut().pop_front().unwrap();
+    assert_eq!(first_id, SessionId::try_from(4).unwrap());
+    assert!(matches!(
+        quic::RecvStream::poll_data(&mut first, &mut cx),
+        Poll::Ready(Ok(None))
+    ));
+
+    let (second_id, mut second) = conn.wt_uni_streams_mut().pop_front().unwrap();
+    assert_eq!(second_id, SessionId::try_from(63).unwrap());
+    assert!(quic::RecvStream::poll_data(&mut second, &mut cx).is_pending());
+}
+
+#[test]
+fn capsule_parser_handles_fragmented_unknown_drain_and_close_capsules() {
+    let mut wire = BytesMut::new();
+    // Unknown capsule 0x1234 with 5 bytes payload (streaming-skipped).
+    VarInt::from_u32(0x1234).encode(&mut wire);
+    VarInt::from_u32(5).encode(&mut wire);
+    wire.put_slice(b"hello");
+    // DRAIN_WEBTRANSPORT_SESSION (0x78ae, length 0).
+    wire.put_slice(&encode_drain_capsule());
+    // Another unknown capsule with 0-byte payload.
+    VarInt::from_u32(0x21).encode(&mut wire);
+    VarInt::from_u32(0).encode(&mut wire);
+    // CLOSE_WEBTRANSPORT_SESSION (0x2843) with code 4242 and UTF-8 reason.
+    wire.put_slice(&encode_close_capsule(4242, "graceful shutdown").unwrap());
+
+    let mut parser = CapsuleParser::default();
+    let mut saw_drain = false;
+    for byte in wire.freeze().iter().copied() {
+        let single = [byte];
+        let mut slice = &single[..];
+        parser.feed(&mut slice, &mut saw_drain).unwrap();
+    }
+    assert!(saw_drain);
+    assert_eq!(
+        parser.finish().unwrap(),
+        Some((4242, "graceful shutdown".to_string()))
+    );
+}
+
+#[test]
+fn capsule_parser_rejects_oversized_malformed_and_truncated_capsules() {
+    // 1. CLOSE_WEBTRANSPORT_SESSION reason > 1024 bytes is rejected immediately at length varint.
+    let mut oversized = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut oversized);
+    VarInt::try_from(4 + MAX_CLOSE_REASON_BYTES + 1)
+        .unwrap()
+        .encode(&mut oversized);
+    let mut parser = CapsuleParser::default();
+    let mut saw_drain = false;
+    assert!(
+        parser
+            .feed(&mut oversized.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 2. CLOSE_WEBTRANSPORT_SESSION length < 4 (missing 32-bit error code).
+    let mut too_short = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut too_short);
+    VarInt::from_u32(3).encode(&mut too_short);
+    let mut parser = CapsuleParser::default();
+    assert!(
+        parser
+            .feed(&mut too_short.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 3. CLOSE_WEBTRANSPORT_SESSION with invalid UTF-8 reason.
+    let mut bad_utf8 = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut bad_utf8);
+    VarInt::from_u32(6).encode(&mut bad_utf8);
+    bad_utf8.put_u32(7);
+    bad_utf8.put_slice(&[0xff, 0xfe]);
+    let mut parser = CapsuleParser::default();
+    assert!(parser.feed(&mut bad_utf8.freeze(), &mut saw_drain).is_err());
+
+    // 4. Trailing byte after CLOSE_WEBTRANSPORT_SESSION.
+    let mut trailing = BytesMut::from(encode_close_capsule(0, "ok").unwrap().as_ref());
+    trailing.put_u8(0);
+    let mut parser = CapsuleParser::default();
+    assert!(parser.feed(&mut trailing.freeze(), &mut saw_drain).is_err());
+
+    // 5. Non-empty DRAIN_WEBTRANSPORT_SESSION.
+    let mut bad_drain = BytesMut::new();
+    VarInt::try_from(DRAIN_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut bad_drain);
+    VarInt::from_u32(1).encode(&mut bad_drain);
+    bad_drain.put_u8(0);
+    let mut parser = CapsuleParser::default();
+    assert!(
+        parser
+            .feed(&mut bad_drain.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 6. Truncated unknown capsule at EOF.
+    let mut truncated = BytesMut::new();
+    VarInt::from_u32(0x5555).encode(&mut truncated);
+    VarInt::from_u32(10).encode(&mut truncated);
+    truncated.put_slice(b"short");
+    let mut parser = CapsuleParser::default();
+    parser
+        .feed(&mut truncated.freeze(), &mut saw_drain)
+        .unwrap();
+    assert!(parser.finish().is_err());
+
+    // 7. Outbound close_session rejects > 1024-byte reason.
+    let huge_reason = "x".repeat(MAX_CLOSE_REASON_BYTES + 1);
+    assert!(matches!(
+        encode_close_capsule(1, &huge_reason),
+        Err(StreamError::StreamError {
+            code: Code::H3_MESSAGE_ERROR,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn connect_stream_parses_capsules_and_outbound_close_ends_session() {
+    // Inbound DRAIN + CLOSE capsules inside HTTP/3 DATA frames on CONNECT stream.
+    let transport = configured_transport();
+    let mut capsule_bytes = BytesMut::new();
+    capsule_bytes.put_slice(&encode_drain_capsule());
+    capsule_bytes.put_slice(&encode_close_capsule(99, "bye").unwrap());
+    let mut data_frame: WriteBuf<Bytes> = Frame::Data(capsule_bytes.freeze()).into();
+
+    let mut connect = http_stream(0, true);
+    let mut connect_bytes = BytesMut::from(connect.data.take().unwrap().as_ref());
+    connect_bytes.put(data_frame.copy_to_bytes(data_frame.remaining()));
+    connect.data = Some(connect_bytes.freeze());
+
+    let mut transport = transport;
+    transport.input.push_front(connect);
+    let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+    let resolver = ready(conn.accept()).unwrap().unwrap();
+    let (req, stream) = ready(resolver.resolve_request()).unwrap();
+    let upgrade = ConnectRequest::from_request(&req).unwrap();
+    let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+    assert!(ready(session.draining()));
+    assert!(session.is_draining());
+    assert_eq!(ready(session.closed()), SessionClose::EndOfStream);
+    assert_eq!(session.last_close_capsule(), Some((99, "bye".to_string())));
+
+    // Outbound drain_session + close_session transitions session to Local closed.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    assert!(!session.is_draining());
+    ready(session.drain_session()).unwrap();
+    assert!(session.is_draining());
+    assert!(ready(session.draining()));
+    ready(session.close_session(7, "server done")).unwrap();
+    assert_eq!(ready(session.closed()), SessionClose::Local);
+    assert!(ready(session.open_uni()).is_err());
+}
+
+#[test]
+fn poisoned_locks_do_not_panic_and_transition_to_error_states() {
+    // 1. Poison `control` lock: `closed()`, `close()`, `last_close_capsule()`, `open_uni()`,
+    //    `split()` do not panic.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = session.control.lock().unwrap();
+        panic!("simulate panic while holding control mutex");
+    }));
+    assert!(session.control.is_poisoned());
+    assert_eq!(ready(session.closed()), SessionClose::StreamError);
+    assert_eq!(session.last_close_capsule(), None);
+    session.close();
+    assert!(ready(session.open_uni()).is_err());
+    let (_conn, _stream) = session.split();
+
+    // 2. Poison `incoming.conn` lock: `accept_uni()`, `accept_bi()`, `open_bi()` return errors
+    //    without panicking.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = session.incoming().conn.lock().unwrap();
+        panic!("simulate panic while holding conn mutex");
+    }));
+    assert!(session.incoming().conn.is_poisoned());
+    assert!(ready(session.incoming().accept_uni()).is_err());
+    assert!(ready(session.incoming().accept_bi()).is_err());
+    assert!(ready(session.open_bi()).is_err());
 }

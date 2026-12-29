@@ -5,19 +5,19 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use bytes::Buf;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use h3::error::connection_error_creators::CloseStream;
 use h3::error::internal_error::InternalConnectionError;
-use h3::error::{Code, ConnectionError, StreamError};
+use h3::error::{Code, ConnectionError, LocalError, StreamError};
 use h3::ext::Protocol;
 use h3::frame::FrameStream;
 use h3::proto::frame::Frame;
-use h3::quic::{self, OpenStreams, SendStreamUnframed, WriteBuf};
-use h3::server::{Connection, RequestStream};
+use h3::proto::varint::VarInt;
+use h3::quic::{self, OpenStreams, SendStreamUnframed, StreamId, WriteBuf};
 use h3::stream::{BidiStreamHeader, BufRecvStream, UniStreamHeader};
 use h3::webtransport::SessionId;
 use h3::{ConnectionState, SharedState};
@@ -26,6 +26,16 @@ use h3_datagram::quic_traits;
 use http::{Method, Request, Response, StatusCode};
 
 use super::stream::{BidiStream, RecvStream, SendStream};
+use crate::server::{Builder, Connection, RequestResolver, RequestStream, builder};
+
+/// Capsule type for `CLOSE_WEBTRANSPORT_SESSION`.
+pub const CLOSE_WEBTRANSPORT_SESSION_TYPE: u64 = 0x2843;
+
+/// Capsule type for `DRAIN_WEBTRANSPORT_SESSION`.
+pub const DRAIN_WEBTRANSPORT_SESSION_TYPE: u64 = 0x78ae;
+
+/// Maximum UTF-8 byte length permitted in a `CLOSE_WEBTRANSPORT_SESSION` reason phrase.
+pub const MAX_CLOSE_REASON_BYTES: usize = 1024;
 
 /// A checked WebTransport CONNECT request. Construct it before giving up
 /// ownership of the connection and request stream.
@@ -92,15 +102,15 @@ pub use datagrams::*;
 
 /// Configure a single WebTransport session and a finite per-connection
 /// budget for unclaimed unidirectional extension streams.
-pub fn server_builder(max_buffered_uni: usize) -> h3::server::Builder {
-    let mut builder = h3::server::builder();
-    builder
+pub fn server_builder(max_buffered_uni: usize) -> Builder {
+    let mut server = builder();
+    server
         .enable_webtransport(true)
         .enable_extended_connect(true)
         .enable_datagram(true)
         .max_webtransport_sessions(1)
         .max_buffered_extension_streams(max_buffered_uni);
-    builder
+    server
 }
 
 /// The first terminal event observed on the session's CONNECT stream.
@@ -119,15 +129,32 @@ pub enum SessionClose {
 }
 
 struct Control<S, B> {
-    stream: RequestStream<S, B>,
+    stream: Option<RequestStream<S, B>>,
+    sending: bool,
+    draining: bool,
+    close_capsule: Option<(u32, String)>,
     closed: Option<SessionClose>,
+    parser: CapsuleParser,
+}
+
+impl<S, B> Control<S, B> {
+    fn new(stream: RequestStream<S, B>) -> Self {
+        Self {
+            stream: Some(stream),
+            sending: false,
+            draining: false,
+            close_capsule: None,
+            closed: None,
+            parser: CapsuleParser::default(),
+        }
+    }
 }
 
 /// WebTransport session driver.
 ///
 /// Maintains the session using the underlying HTTP/3 connection.
 ///
-/// Similar to [`h3::server::Connection`](https://docs.rs/h3/latest/h3/server/struct.Connection.html) it is generic over the QUIC implementation and Buffer.
+/// Similar to [`crate::server::Connection`] it is generic over the QUIC implementation and Buffer.
 pub struct WebTransportSession<C, B>
 where
     C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
@@ -136,6 +163,7 @@ where
 {
     // See: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-2-3
     session_id: SessionId,
+    connect_id: StreamId,
     /// The underlying HTTP/3 connection
     incoming: IncomingStreams<C, B>,
     control: Mutex<Control<C::BidiStream, B>>,
@@ -172,7 +200,11 @@ where
             incoming, control, ..
         } = self;
 
-        (incoming.conn, control.into_inner().unwrap().stream)
+        let control = control.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let stream = control
+            .stream
+            .expect("exclusive ownership of WebTransportSession implies no active capsule send");
+        (incoming.conn, stream)
     }
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
@@ -185,7 +217,8 @@ where
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
     ) -> Result<Self, StreamError> {
-        if !stream.send_id().is_request() {
+        let connect_id = stream.send_id();
+        if !connect_id.is_request() {
             return Err(StreamError::StreamError {
                 code: Code::H3_MESSAGE_ERROR,
                 reason: "expected a client-initiated bidirectional stream".into(),
@@ -239,14 +272,12 @@ where
         )
         .await?;
 
-        let session_id = stream.send_id().into();
+        let session_id = connect_id.into();
         Ok(Self {
             session_id,
-            incoming: IncomingStreams::new(conn, session_id),
-            control: Mutex::new(Control {
-                stream,
-                closed: None,
-            }),
+            connect_id,
+            incoming: IncomingStreams::new(conn, session_id, shared.clone()),
+            control: Mutex::new(Control::new(stream)),
             close_wake: Arc::default(),
             shared,
         })
@@ -264,49 +295,238 @@ where
     /// Wait for CONNECT to end. All waiters see the same terminal event.
     ///
     /// Poll this alongside the incoming dispatcher to observe idle peer closure.
-    /// This driver drains CONNECT DATA without interpreting capsule payloads.
-    /// A peer half-close prevents new opens but leaves ordinary HTTP requests usable.
+    /// Incrementally parses `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) and bounded
+    /// `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`, reason up to [`MAX_CLOSE_REASON_BYTES`])
+    /// capsules across HTTP/3 `DATA` frames while streaming-skipping unknown capsules
+    /// per RFC 9297 Section 3.2. Malformed or truncated capsules terminate the CONNECT
+    /// stream with [`Code::H3_MESSAGE_ERROR`] and resolve to [`SessionClose::StreamError`].
     pub async fn closed(&self) -> SessionClose {
         let mut waiter = None;
+        poll_fn(|cx| self.poll_control_recv(&mut waiter, cx)).await
+    }
+
+    /// Returns `true` if a `DRAIN_WEBTRANSPORT_SESSION` capsule has been received
+    /// from the peer or sent locally via [`Self::drain_session`].
+    pub fn is_draining(&self) -> bool {
+        match self.control.lock() {
+            Ok(control) => control.draining,
+            Err(poisoned) => poisoned.into_inner().draining,
+        }
+    }
+
+    /// Wait until a `DRAIN_WEBTRANSPORT_SESSION` capsule is observed (`true`),
+    /// or return `false` if the session closes first without draining.
+    pub async fn draining(&self) -> bool {
+        let mut waiter = None;
         poll_fn(|cx| {
-            let wake = self.close_wake.register(&mut waiter, cx);
-            let mut control = self.control.lock().unwrap();
-            if let Some(reason) = control.closed {
-                return Poll::Ready(reason);
+            if self.is_draining() {
+                return Poll::Ready(true);
             }
-            let reason = match control
-                .stream
-                .poll_recv_data(&mut Context::from_waker(&wake))
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(Some(_))) => {
-                    drop(control);
-                    wake.wake();
-                    return Poll::Pending;
+            match self.poll_control_recv(&mut waiter, cx) {
+                Poll::Ready(_) => Poll::Ready(self.is_draining()),
+                Poll::Pending => {
+                    if self.is_draining() {
+                        Poll::Ready(true)
+                    } else {
+                        Poll::Pending
+                    }
                 }
-                Poll::Ready(Ok(None)) => SessionClose::EndOfStream,
-                Poll::Ready(Err(StreamError::RemoteTerminate { code })) => {
-                    SessionClose::Reset(code)
-                }
-                Poll::Ready(Err(StreamError::ConnectionError(_))) => SessionClose::ConnectionError,
-                Poll::Ready(Err(_)) => SessionClose::StreamError,
-            };
-            control.closed = Some(reason);
-            drop(control);
-            wake.wake();
-            Poll::Ready(reason)
+            }
         })
         .await
+    }
+
+    /// Returns the `(code, reason)` received in a valid peer `CLOSE_WEBTRANSPORT_SESSION`
+    /// capsule after the CONNECT request body has cleanly ended.
+    pub fn last_close_capsule(&self) -> Option<(u32, String)> {
+        match self.control.lock() {
+            Ok(control) => control.close_capsule.clone(),
+            Err(_) => None,
+        }
+    }
+
+    fn poll_control_recv(
+        &self,
+        waiter: &mut Option<Arc<Waker>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<SessionClose> {
+        let wake = self.close_wake.register(waiter, cx);
+        let mut control = match self.control.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let reason = match guard.closed {
+                    Some(reason) => reason,
+                    None => {
+                        if let Some(stream) = guard.stream.as_mut() {
+                            stream.stop_sending(Code::H3_INTERNAL_ERROR);
+                            stream.stop_stream(Code::H3_INTERNAL_ERROR);
+                        }
+                        guard.closed = Some(SessionClose::StreamError);
+                        SessionClose::StreamError
+                    }
+                };
+                drop(guard);
+                wake.wake();
+                return Poll::Ready(reason);
+            }
+        };
+        if let Some(reason) = control.closed {
+            return Poll::Ready(reason);
+        }
+        let Some(mut stream) = control.stream.take() else {
+            // An outgoing capsule write is briefly in flight; close_wake will
+            // fire as soon as the stream is restored.
+            return Poll::Pending;
+        };
+
+        let mut saw_drain = false;
+        let poll_result = stream.poll_recv_data(&mut Context::from_waker(&wake));
+        let outcome = match poll_result {
+            Poll::Pending => {
+                control.stream = Some(stream);
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(Some(mut chunk))) => {
+                match control.parser.feed(&mut chunk, &mut saw_drain) {
+                    Ok(()) => {
+                        if saw_drain {
+                            control.draining = true;
+                        }
+                        control.stream = Some(stream);
+                        drop(control);
+                        wake.wake();
+                        return Poll::Pending;
+                    }
+                    Err(()) => {
+                        stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                        stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                        SessionClose::StreamError
+                    }
+                }
+            }
+            Poll::Ready(Ok(None)) => match control.parser.finish() {
+                Ok(close_capsule) => {
+                    control.close_capsule = close_capsule;
+                    SessionClose::EndOfStream
+                }
+                Err(()) => {
+                    stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                    stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                    SessionClose::StreamError
+                }
+            },
+            Poll::Ready(Err(StreamError::RemoteTerminate { code })) => SessionClose::Reset(code),
+            Poll::Ready(Err(StreamError::ConnectionError(_))) => SessionClose::ConnectionError,
+            Poll::Ready(Err(_)) => SessionClose::StreamError,
+        };
+
+        if saw_drain {
+            control.draining = true;
+        }
+        control.stream = Some(stream);
+        control.closed = Some(outcome);
+        drop(control);
+        wake.wake();
+        Poll::Ready(outcome)
+    }
+
+    /// Send a `DRAIN_WEBTRANSPORT_SESSION` (`0x78ae`) capsule on the CONNECT stream,
+    /// requesting that the peer gracefully drain the session without closing it yet.
+    pub async fn drain_session(&self) -> Result<(), StreamError>
+    where
+        B: From<Bytes>,
+    {
+        let payload = encode_drain_capsule();
+        self.send_capsule_frame(B::from(payload), false).await
+    }
+
+    /// Send a `CLOSE_WEBTRANSPORT_SESSION` (`0x2843`) capsule on the CONNECT stream
+    /// and finish the response body cleanly.
+    ///
+    /// Returns an [`Code::H3_MESSAGE_ERROR`] [`StreamError`] without modifying the
+    /// stream if `reason` exceeds [`MAX_CLOSE_REASON_BYTES`] (1024 bytes).
+    pub async fn close_session(&self, code: u32, reason: &str) -> Result<(), StreamError>
+    where
+        B: From<Bytes>,
+    {
+        let payload = encode_close_capsule(code, reason)?;
+        self.send_capsule_frame(B::from(payload), true).await
+    }
+
+    async fn send_capsule_frame(&self, frame_data: B, finish: bool) -> Result<(), StreamError> {
+        let mut waiter = None;
+        let stream = poll_fn(|cx| {
+            let _ = self.close_wake.register(&mut waiter, cx);
+            let mut control = self.control.lock().map_err(|_| poisoned_stream_error())?;
+            if let Some(reason) = control.closed {
+                return Poll::Ready(Err(session_ended(reason)));
+            }
+            if control.sending {
+                return Poll::Pending;
+            }
+            let Some(stream) = control.stream.take() else {
+                return Poll::Pending;
+            };
+            control.sending = true;
+            if !finish {
+                control.draining = true;
+            }
+            Poll::Ready(Ok(stream))
+        })
+        .await?;
+
+        let mut guard = RestoreControlStream {
+            session: self,
+            stream: Some(stream),
+            finish_close: false,
+        };
+
+        let result = {
+            let stream = guard.stream.as_mut().expect("stream checked out");
+            let mut send_fut = std::pin::pin!(async {
+                stream.send_data(frame_data).await?;
+                if finish {
+                    stream.finish().await?;
+                }
+                Ok::<(), StreamError>(())
+            });
+            let mut abort_waiter = None;
+            poll_fn(|cx| {
+                let _ = self.close_wake.register(&mut abort_waiter, cx);
+                match self.control.lock() {
+                    Ok(control) => {
+                        if let Some(reason) = control.closed {
+                            return Poll::Ready(Err(session_ended(reason)));
+                        }
+                    }
+                    Err(_) => return Poll::Ready(Err(poisoned_stream_error())),
+                }
+                send_fut.as_mut().poll(cx)
+            })
+            .await
+        };
+
+        if result.is_ok() && finish {
+            guard.finish_close = true;
+        }
+        drop(guard);
+        result
     }
 
     /// Abort this CONNECT stream locally. Existing application streams remain
     /// owned by the caller. This does not shut down the HTTP/3 connection.
     pub fn close(&self) {
-        let mut control = self.control.lock().unwrap();
+        let mut control = match self.control.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if control.closed.is_none() {
             control.closed = Some(SessionClose::Local);
-            control.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-            control.stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+            if let Some(stream) = control.stream.as_mut() {
+                stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+            }
             drop(control);
             self.close_wake.wake_by_ref();
         }
@@ -323,8 +543,13 @@ where
                 return Poll::Ready(Err(session_ended(reason)));
             }
             let result = operation.as_mut().poll(cx);
-            if let Some(reason) = self.control.lock().unwrap().closed {
-                return Poll::Ready(Err(session_ended(reason)));
+            match self.control.lock() {
+                Ok(control) => {
+                    if let Some(reason) = control.closed {
+                        return Poll::Ready(Err(session_ended(reason)));
+                    }
+                }
+                Err(_) => return Poll::Ready(Err(poisoned_stream_error())),
             }
             result
         })
@@ -335,11 +560,13 @@ where
     ///
     /// TODO: maybe make async. `quinn` does not require an async send
     pub fn datagram_sender(&self) -> DatagramSender<C::SendDatagramHandler, B> {
-        self.incoming
-            .conn
-            .lock()
-            .unwrap()
-            .get_datagram_sender(self.control.lock().unwrap().stream.send_id())
+        match self.incoming.conn.lock() {
+            Ok(conn) => conn.get_datagram_sender(self.connect_id),
+            Err(poisoned) => {
+                self.incoming.mark_connection_poisoned();
+                poisoned.into_inner().get_datagram_sender(self.connect_id)
+            }
+        }
     }
 
     /// Access incoming streams and HTTP requests at the connection level.
@@ -349,8 +576,12 @@ where
 
     // Backends can store one pending operation per direction in an opener.
     // Each caller must retain its own opener while waiting for stream credit.
-    fn opener(&self) -> C::OpenStreams {
-        self.incoming.conn.lock().unwrap().inner.conn.opener()
+    fn opener(&self) -> Result<C::OpenStreams, StreamError> {
+        let conn =
+            self.incoming.conn.lock().map_err(|_| {
+                StreamError::ConnectionError(self.incoming.mark_connection_poisoned())
+            })?;
+        Ok(conn.inner.conn.inner.opener())
     }
 
     /// Open a bidirectional stream belonging to this session.
@@ -359,7 +590,7 @@ where
         C::BidiStream: SendStreamUnframed<B>,
     {
         self.while_open(async {
-            let mut opener = self.opener();
+            let mut opener = self.opener()?;
             let opened = poll_fn(|cx| opener.poll_open_bidi(cx))
                 .await
                 .map_err(|err| self.handle_quic_stream_error(err))?;
@@ -382,7 +613,7 @@ where
         C::SendStream: SendStreamUnframed<B>,
     {
         self.while_open(async {
-            let mut opener = self.opener();
+            let mut opener = self.opener()?;
             let opened = poll_fn(|cx| opener.poll_open_send(cx))
                 .await
                 .map_err(|err| self.handle_quic_stream_error(err))?;
@@ -405,6 +636,47 @@ where
     }
 }
 
+struct RestoreControlStream<'a, C, B>
+where
+    C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    Connection<C, B>: HandleDatagramsExt<C, B>,
+    B: Buf,
+{
+    session: &'a WebTransportSession<C, B>,
+    stream: Option<RequestStream<C::BidiStream, B>>,
+    finish_close: bool,
+}
+
+impl<C, B> Drop for RestoreControlStream<'_, C, B>
+where
+    C: quic::Connection<B> + quic_traits::DatagramConnectionExt<B>,
+    Connection<C, B>: HandleDatagramsExt<C, B>,
+    B: Buf,
+{
+    fn drop(&mut self) {
+        let Some(mut stream) = self.stream.take() else {
+            return;
+        };
+        let mut control = match self.session.control.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        control.sending = false;
+        if self.finish_close {
+            stream.stop_sending(Code::H3_NO_ERROR);
+            if control.closed.is_none() {
+                control.closed = Some(SessionClose::Local);
+            }
+        } else if control.closed == Some(SessionClose::Local) {
+            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+            stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+        }
+        control.stream = Some(stream);
+        drop(control);
+        self.session.close_wake.wake_by_ref();
+    }
+}
+
 impl<C, B> CloseStream for WebTransportSession<C, B>
 where
     Connection<C, B>: HandleDatagramsExt<C, B>,
@@ -417,6 +689,235 @@ fn session_ended(reason: SessionClose) -> StreamError {
     StreamError::StreamError {
         code: Code::H3_REQUEST_CANCELLED,
         reason: format!("WebTransport session ended: {reason:?}"),
+    }
+}
+
+fn poisoned_stream_error() -> StreamError {
+    StreamError::StreamError {
+        code: Code::H3_INTERNAL_ERROR,
+        reason: "WebTransport session state poisoned".into(),
+    }
+}
+
+fn poisoned_connection_error() -> InternalConnectionError {
+    InternalConnectionError::new(
+        Code::H3_INTERNAL_ERROR,
+        "HTTP/3 connection state poisoned".to_string(),
+    )
+}
+
+fn encode_drain_capsule() -> Bytes {
+    let mut buf = BytesMut::with_capacity(8);
+    VarInt::try_from(DRAIN_WEBTRANSPORT_SESSION_TYPE)
+        .expect("static capsule type fits in VarInt")
+        .encode(&mut buf);
+    VarInt::from_u32(0).encode(&mut buf);
+    buf.freeze()
+}
+
+fn encode_close_capsule(code: u32, reason: &str) -> Result<Bytes, StreamError> {
+    if reason.len() > MAX_CLOSE_REASON_BYTES {
+        return Err(StreamError::StreamError {
+            code: Code::H3_MESSAGE_ERROR,
+            reason: format!(
+                "WebTransport close reason length {} exceeds {} bytes",
+                reason.len(),
+                MAX_CLOSE_REASON_BYTES
+            ),
+        });
+    }
+    let payload_len = 4 + reason.len();
+    let mut buf = BytesMut::with_capacity(16 + payload_len);
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .expect("static capsule type fits in VarInt")
+        .encode(&mut buf);
+    VarInt::try_from(payload_len)
+        .expect("bounded close payload fits in VarInt")
+        .encode(&mut buf);
+    buf.put_u32(code);
+    buf.put_slice(reason.as_bytes());
+    Ok(buf.freeze())
+}
+
+struct CapsuleParser {
+    state: CapsuleState,
+    pending_close: Option<(u32, String)>,
+}
+
+impl Default for CapsuleParser {
+    fn default() -> Self {
+        Self {
+            state: CapsuleState::ReadType {
+                buf: [0; VarInt::MAX_SIZE],
+                len: 0,
+            },
+            pending_close: None,
+        }
+    }
+}
+
+enum CapsuleState {
+    ReadType {
+        buf: [u8; VarInt::MAX_SIZE],
+        len: usize,
+    },
+    ReadLen {
+        capsule_type: u64,
+        buf: [u8; VarInt::MAX_SIZE],
+        len: usize,
+    },
+    ReadClosePayload {
+        payload: Vec<u8>,
+        expected: usize,
+    },
+    SkipUnknown {
+        remaining: u64,
+    },
+    AfterClose,
+}
+
+impl CapsuleParser {
+    fn feed<D: Buf>(&mut self, data: &mut D, saw_drain: &mut bool) -> Result<(), ()> {
+        while data.has_remaining() {
+            match &mut self.state {
+                CapsuleState::ReadType { buf, len } => {
+                    if let Some(capsule_type) = feed_varint(data, buf, len) {
+                        self.state = CapsuleState::ReadLen {
+                            capsule_type,
+                            buf: [0; VarInt::MAX_SIZE],
+                            len: 0,
+                        };
+                    }
+                }
+                CapsuleState::ReadLen {
+                    capsule_type,
+                    buf,
+                    len,
+                } => {
+                    let ty = *capsule_type;
+                    if let Some(capsule_len) = feed_varint(data, buf, len) {
+                        match ty {
+                            DRAIN_WEBTRANSPORT_SESSION_TYPE => {
+                                if capsule_len != 0 {
+                                    return Err(());
+                                }
+                                *saw_drain = true;
+                                self.state = CapsuleState::ReadType {
+                                    buf: [0; VarInt::MAX_SIZE],
+                                    len: 0,
+                                };
+                            }
+                            CLOSE_WEBTRANSPORT_SESSION_TYPE => {
+                                let max_len = 4 + MAX_CLOSE_REASON_BYTES as u64;
+                                if !(4..=max_len).contains(&capsule_len) {
+                                    return Err(());
+                                }
+                                let expected = capsule_len as usize;
+                                self.state = CapsuleState::ReadClosePayload {
+                                    payload: Vec::with_capacity(expected),
+                                    expected,
+                                };
+                            }
+                            _ => {
+                                if capsule_len == 0 {
+                                    self.state = CapsuleState::ReadType {
+                                        buf: [0; VarInt::MAX_SIZE],
+                                        len: 0,
+                                    };
+                                } else {
+                                    self.state = CapsuleState::SkipUnknown {
+                                        remaining: capsule_len,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                CapsuleState::ReadClosePayload { payload, expected } => {
+                    while payload.len() < *expected && data.has_remaining() {
+                        let chunk = data.chunk();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let take = (*expected - payload.len()).min(chunk.len());
+                        payload.extend_from_slice(&chunk[..take]);
+                        data.advance(take);
+                    }
+                    if payload.len() == *expected {
+                        let code =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let reason = std::str::from_utf8(&payload[4..])
+                            .map_err(|_| ())?
+                            .to_owned();
+                        self.pending_close = Some((code, reason));
+                        self.state = CapsuleState::AfterClose;
+                    }
+                }
+                CapsuleState::SkipUnknown { remaining } => {
+                    let step = (*remaining).min(data.remaining() as u64);
+                    data.advance(step as usize);
+                    *remaining -= step;
+                    if *remaining == 0 {
+                        self.state = CapsuleState::ReadType {
+                            buf: [0; VarInt::MAX_SIZE],
+                            len: 0,
+                        };
+                    }
+                }
+                CapsuleState::AfterClose => {
+                    // draft-ietf-webtrans-http3: no bytes may follow CLOSE_WEBTRANSPORT_SESSION.
+                    self.pending_close = None;
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Option<(u32, String)>, ()> {
+        match self.state {
+            CapsuleState::ReadType { len: 0, .. } => Ok(None),
+            CapsuleState::AfterClose => Ok(self.pending_close.take()),
+            _ => {
+                self.pending_close = None;
+                Err(())
+            }
+        }
+    }
+}
+
+fn feed_varint<D: Buf>(
+    data: &mut D,
+    buf: &mut [u8; VarInt::MAX_SIZE],
+    len: &mut usize,
+) -> Option<u64> {
+    if *len == 0 && data.has_remaining() {
+        buf[0] = data.get_u8();
+        *len = 1;
+    }
+    if *len == 0 {
+        return None;
+    }
+    let target = VarInt::encoded_size(buf[0]);
+    while *len < target && data.has_remaining() {
+        let chunk = data.chunk();
+        if chunk.is_empty() {
+            break;
+        }
+        let take = (target - *len).min(chunk.len());
+        buf[*len..*len + take].copy_from_slice(&chunk[..take]);
+        data.advance(take);
+        *len += take;
+    }
+    if *len == target {
+        let mut slice = &buf[..target];
+        Some(
+            VarInt::decode(&mut slice)
+                .expect("complete RFC 9000 varint slice must decode")
+                .into_inner(),
+        )
+    } else {
+        None
     }
 }
 
@@ -452,7 +953,7 @@ impl AcceptWake {
         if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
             let current = Arc::new(cx.waker().clone());
             *slot = Some(Arc::clone(&current));
-            let mut waiters = self.0.lock().unwrap();
+            let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             waiters.retain(|w| w.strong_count() != 0);
             waiters.push(Arc::downgrade(&current));
         }
@@ -467,7 +968,11 @@ impl Wake for AcceptWake {
 
     fn wake_by_ref(self: &Arc<Self>) {
         // Never call a task's waker under the registration lock.
-        let waiters = self.0.lock().unwrap().clone();
+        let waiters = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         for waiter in waiters.iter().filter_map(Weak::upgrade) {
             waiter.wake_by_ref();
         }
@@ -482,6 +987,7 @@ type PendingBi<C, B> = Pin<Box<dyn Future<Output = BiResult<C, B>> + Send>>;
 /// requests are delivered to the caller along with labelled streams.
 pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
     conn: Mutex<Connection<C, B>>,
+    shared: Arc<SharedState>,
     session_id: SessionId,
     wake: Arc<AcceptWake>,
     pending: Mutex<VecDeque<PendingBi<C, B>>>,
@@ -490,9 +996,10 @@ pub struct IncomingStreams<C: quic::Connection<B>, B: Buf> {
 }
 
 impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
-    fn new(conn: Connection<C, B>, session_id: SessionId) -> Self {
+    fn new(conn: Connection<C, B>, session_id: SessionId, shared: Arc<SharedState>) -> Self {
         Self {
             conn: Mutex::new(conn),
+            shared,
             session_id,
             wake: Arc::default(),
             pending: Mutex::default(),
@@ -501,9 +1008,17 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
         }
     }
 
+    pub(crate) fn mark_connection_poisoned(&self) -> ConnectionError {
+        let internal = poisoned_connection_error();
+        let _ = self.shared.set_conn_error_and_wake(internal.clone());
+        ConnectionError::Local {
+            error: LocalError::from(internal),
+        }
+    }
+
     /// Accept an incoming unidirectional stream from the client.
     ///
-    /// Buffered streams are returned in the order h3 queued them. This
+    /// Buffered streams are returned in FIFO arrival order. This
     /// does not imply a transport-level ordering between QUIC streams.
     pub fn accept_uni(&self) -> AcceptUni<'_, C, B> {
         AcceptUni {
@@ -531,10 +1046,20 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
         poll_fn(|cx| {
             let waker = self.wake.register(&mut waiter, cx);
             let cx = &mut Context::from_waker(&waker);
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    poisoned.into_inner().clear();
+                    return Poll::Ready(Err(StreamError::ConnectionError(
+                        self.mark_connection_poisoned(),
+                    )));
+                }
+            };
             // Poll each existing resolver once before admitting more work.
             for _ in 0..pending.len() {
-                let mut task = pending.pop_front().unwrap();
+                let Some(mut task) = pending.pop_front() else {
+                    break;
+                };
                 match task.as_mut().poll(cx) {
                     Poll::Pending => pending.push_back(task),
                     Poll::Ready(Ok(None)) => {}
@@ -545,7 +1070,12 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
                 if pending.len() >= self.limit {
                     return Poll::Pending;
                 }
-                let mut conn = self.conn.lock().unwrap();
+                let Ok(mut conn) = self.conn.lock() else {
+                    pending.clear();
+                    return Poll::Ready(Err(StreamError::ConnectionError(
+                        self.mark_connection_poisoned(),
+                    )));
+                };
                 let stream = match conn.poll_accept_request_stream(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(Some(stream))) => stream,
@@ -581,15 +1111,15 @@ impl<C: quic::Connection<B>, B: Buf> IncomingStreams<C, B> {
 const WT_SESSION_GONE: u64 = 0x170d7b68;
 
 async fn resolve_bi<C: quic::Connection<B>, B: Buf>(
-    mut resolver: h3::server::RequestResolver<C, B>,
+    mut resolver: RequestResolver<C, B>,
     timeout: Duration,
     session_id: SessionId,
 ) -> BiResult<C, B> {
     let mut deadline = futures_timer::Delay::new(timeout);
     let mut resolve = std::pin::pin!(async move {
-        let frame = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
+        let frame = poll_fn(|cx| resolver.inner.frame_stream.poll_next(cx)).await;
         if let Ok(Some(Frame::WebTransportStream(id))) = frame {
-            let mut stream = resolver.frame_stream.into_inner();
+            let mut stream = resolver.inner.frame_stream.into_inner();
             if id != session_id {
                 quic::RecvStream::stop_sending(&mut stream, WT_SESSION_GONE);
                 quic::SendStream::reset(&mut stream, WT_SESSION_GONE);
@@ -597,7 +1127,7 @@ async fn resolve_bi<C: quic::Connection<B>, B: Buf>(
             }
             return Ok(Some(AcceptedBi::BidiStream(id, stream)));
         }
-        let (req, mut resp) = resolver.accept_with_frame(frame)?.resolve().await?;
+        let (req, mut resp) = resolver.inner.accept_with_frame(frame)?.resolve().await?;
         if ConnectRequest::matches(req.method(), req.extensions().get()) {
             let mut response = Response::new(());
             *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
@@ -650,10 +1180,13 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let waker = this.incoming.wake.register(&mut this.waiter, cx);
-        let mut conn = this.incoming.conn.lock().unwrap();
-        // Deliver queued work first. Polling a full queue would cause h3
-        // to reject a new stream even though we are about to free a slot.
-        if conn.inner.accepted_streams_mut().wt_uni_streams.is_empty()
+        let Ok(mut conn) = this.incoming.conn.lock() else {
+            this.waiter = None;
+            return Poll::Ready(Err(this.incoming.mark_connection_poisoned()));
+        };
+        // Deliver queued work first. Polling a full queue would reject a new
+        // stream on the transport even though we are about to free a slot.
+        if conn.wt_uni_streams().is_empty()
             && let Err(err) = conn
                 .inner
                 .poll_accept_recv(&mut Context::from_waker(&waker))
@@ -666,13 +1199,11 @@ where
             };
         }
 
-        // accept_bi can also append here. Keep h3's Vec as the only queue
-        // so every buffered stream counts against the connection limit.
-        let streams = &mut conn.inner.accepted_streams_mut().wt_uni_streams;
-        if streams.is_empty() {
+        // accept_bi can also append here. Keep the connection's VecDeque as the
+        // single FIFO queue so every buffered stream counts against the limit.
+        let Some((id, mut stream)) = conn.wt_uni_streams_mut().pop_front() else {
             return Poll::Pending;
-        }
-        let (id, mut stream) = streams.remove(0);
+        };
         if id != this.incoming.session_id {
             quic::RecvStream::stop_sending(&mut stream, WT_SESSION_GONE);
             drop(conn);
