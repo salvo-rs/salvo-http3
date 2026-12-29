@@ -625,12 +625,30 @@ async fn stalled_zero_byte_uni_streams_expire_without_blocking_settings_over_qui
         recv_uni.read_to_end(&mut payload).await.unwrap();
         assert_eq!(payload, b"ok");
 
-        for s in &mut stalled_streams {
-            assert!(s.stopped().await.unwrap().is_some());
-        }
-
-        request.finish().unwrap();
-        assert_eq!(session.closed().await, SessionClose::EndOfStream);
+        // Keep driving server-side unidirectional stream acceptance while waiting
+        // for `STOP_SENDING` on every stalled client stream: on slower/coalesced
+        // UDP stacks (e.g. macOS runners), some of the 8 stalled streams may be
+        // accepted from Quinn during the `accept_uni()` call above, starting their
+        // 60ms header deadline then and requiring the server to keep polling.
+        let drive_server = async {
+            let mut close_fut = std::pin::pin!(session.closed());
+            tokio::select! {
+                biased;
+                close = &mut close_fut => close,
+                res = session.incoming().accept_uni() => {
+                    assert!(res.unwrap().is_none());
+                    close_fut.await
+                }
+            }
+        };
+        let verify_client = async {
+            for s in &mut stalled_streams {
+                assert!(s.stopped().await.unwrap().is_some());
+            }
+            request.finish().unwrap();
+        };
+        let (close_reason, ()) = tokio::join!(drive_server, verify_client);
+        assert_eq!(close_reason, SessionClose::EndOfStream);
     })
     .await
     .expect("stalled uni header timeout test over quinn hung");
