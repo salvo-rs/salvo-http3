@@ -128,12 +128,6 @@ pub enum SessionClose {
     StreamError,
 }
 
-/// Split send and receive halves of an accepted WebTransport `CONNECT` stream.
-pub type SplitConnectStream<S, B> = (
-    RequestStream<<S as quic::BidiStream<B>>::SendStream, B>,
-    RequestStream<<S as quic::BidiStream<B>>::RecvStream, B>,
-);
-
 type ConnectSendStream<C, B> =
     RequestStream<<<C as OpenStreams<B>>::BidiStream as quic::BidiStream<B>>::SendStream, B>;
 type ConnectRecvStream<C, B> =
@@ -209,19 +203,20 @@ where
     C::BidiStream: quic::BidiStream<B>,
     B: Buf,
 {
-    /// Split the session into the underlying connection and split `CONNECT` stream
-    /// halves. This drops any pending first-frame resolutions or upgrade rejections.
+    /// Split the session into the underlying connection and stream. This drops
+    /// any pending first-frame resolutions or upgrade rejections.
     #[allow(clippy::type_complexity)]
-    pub fn split(
-        self,
-    ) -> (
-        Mutex<Connection<C, B>>,
-        SplitConnectStream<C::BidiStream, B>,
-    ) {
+    pub fn split(self) -> (Mutex<Connection<C, B>>, RequestStream<C::BidiStream, B>)
+    where
+        <C::BidiStream as quic::BidiStream<B>>::SendStream: Send + 'static,
+        <C::BidiStream as quic::BidiStream<B>>::RecvStream: Send + 'static,
+        B: Send + 'static,
+    {
         let WebTransportSession {
             incoming,
             control,
             control_send,
+            shared,
             ..
         } = self;
 
@@ -230,7 +225,8 @@ where
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .expect("exclusive ownership of WebTransportSession implies no active capsule send");
-        (incoming.conn, (send_stream, control.recv_stream))
+        let stream = RequestStream::from_split_halves(shared, send_stream, control.recv_stream);
+        (incoming.conn, stream)
     }
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
@@ -526,7 +522,7 @@ where
 
     async fn send_capsule_frame(&self, frame_data: B, finish: bool) -> Result<(), StreamError> {
         let mut waiter = None;
-        let send_stream = poll_fn(|cx| {
+        let mut guard = poll_fn(|cx| {
             let _ = self.close_wake.register(&mut waiter, cx);
             let mut control = self.control.lock().map_err(|_| poisoned_stream_error())?;
             if let Some(reason) = control.closed {
@@ -552,20 +548,20 @@ where
                 if let Ok(mut control) = self.control.lock() {
                     control.sending = false;
                 }
+                self.close_wake.wake_by_ref();
                 return Poll::Ready(Err(poisoned_stream_error()));
+            };
+            let guard = RestoreControlSend {
+                session: self,
+                stream: Some(send_stream),
+                finish_close: false,
             };
             if newly_draining {
                 self.close_wake.wake_by_ref();
             }
-            Poll::Ready(Ok(send_stream))
+            Poll::Ready(Ok(guard))
         })
         .await?;
-
-        let mut guard = RestoreControlSend {
-            session: self,
-            stream: Some(send_stream),
-            finish_close: false,
-        };
 
         let result = {
             let stream = guard.stream.as_mut().expect("send stream checked out");
@@ -744,19 +740,17 @@ where
         let Some(mut send_stream) = self.stream.take() else {
             return;
         };
-        let stop_code = {
+
+        // Check for a pending stop code while `control.sending` still prevents
+        // concurrent senders from checking out `control_send`.
+        let pre_restore_stop = if self.finish_close {
+            None
+        } else {
             let mut control = match self.session.control.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            control.sending = false;
-            if self.finish_close {
-                control.recv_stream.stop_sending(Code::H3_NO_ERROR);
-                if control.closed.is_none() {
-                    control.closed = Some(SessionClose::Local);
-                }
-                None
-            } else if let Some(code) = control.pending_stop_stream.take() {
+            if let Some(code) = control.pending_stop_stream.take() {
                 Some(code)
             } else if control.closed.is_some() {
                 Some(Code::H3_REQUEST_CANCELLED)
@@ -764,15 +758,50 @@ where
                 None
             }
         };
-        if let Some(code) = stop_code {
+        if let Some(code) = pre_restore_stop {
             send_stream.stop_stream(code);
         }
-        let mut send_guard = match self.session.control_send.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+
+        // Restore the send half before clearing `control.sending` so a concurrent
+        // `drain_session()` or `close_session()` never observes an empty slot.
+        {
+            let mut send_guard = match self.session.control_send.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *send_guard = Some(send_stream);
+        }
+
+        let post_restore_stop = {
+            let mut control = match self.session.control.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let post_stop = if self.finish_close {
+                control.recv_stream.stop_sending(Code::H3_NO_ERROR);
+                if control.closed.is_none() {
+                    control.closed = Some(SessionClose::Local);
+                }
+                control.pending_stop_stream = None;
+                None
+            } else if pre_restore_stop.is_none() {
+                if let Some(code) = control.pending_stop_stream.take() {
+                    Some(code)
+                } else if control.closed.is_some() {
+                    Some(Code::H3_REQUEST_CANCELLED)
+                } else {
+                    None
+                }
+            } else {
+                control.pending_stop_stream = None;
+                None
+            };
+            control.sending = false;
+            post_stop
         };
-        *send_guard = Some(send_stream);
-        drop(send_guard);
+        if let Some(code) = post_restore_stop {
+            self.session.stop_send_if_idle(code);
+        }
         self.session.close_wake.wake_by_ref();
     }
 }
@@ -1236,7 +1265,10 @@ async fn resolve_bi<C: quic::Connection<B>, B: Buf>(
             resp.finish().await?;
             Ok(None)
         } else {
-            Ok(Some(AcceptedBi::Request(Box::new(req), resp)))
+            Ok(Some(AcceptedBi::Request(
+                Box::new(req),
+                RequestStream::from_h3(resp),
+            )))
         }
     });
     poll_fn(|cx| {

@@ -450,11 +450,104 @@ async fn capsules_drain_and_close_in_both_directions_over_quinn() {
 #[tokio::test]
 async fn salvo_server_builder_and_session_split_preserve_connection_types() {
     use std::borrow::Cow;
-    use std::future::poll_fn;
+    use std::future::{Future, poll_fn};
     use std::sync::Mutex;
-    use std::task::Poll;
+    use std::task::{Context, Poll};
 
     use salvo_http3::ConnectionState;
+
+    // Mirror Salvo's `H3RequestStream` and `ResponseStream` trait bounds to lock in
+    // compile-time compatibility with `salvo-core`.
+    trait SalvoH3RequestStream {
+        type Error;
+
+        fn poll_recv_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<impl Buf + use<Self>>, Self::Error>>;
+
+        fn poll_recv_trailers(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>>;
+
+        fn stop_sending(&mut self, error_code: Code);
+    }
+
+    impl<S, B> SalvoH3RequestStream for salvo_http3::server::RequestStream<S, B>
+    where
+        S: salvo_http3::quic::RecvStream,
+        B: Buf,
+    {
+        type Error = StreamError;
+
+        fn poll_recv_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<impl Buf + use<S, B>>, Self::Error>> {
+            Self::poll_recv_data(self, cx)
+        }
+
+        fn poll_recv_trailers(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>> {
+            Self::poll_recv_trailers(self, cx)
+        }
+
+        fn stop_sending(&mut self, error_code: Code) {
+            Self::stop_sending(self, error_code);
+        }
+    }
+
+    trait SalvoResponseStream {
+        type Error;
+
+        fn send_response(
+            &mut self,
+            response: http::Response<()>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn send_data(
+            &mut self,
+            data: Bytes,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn send_trailers(
+            &mut self,
+            trailers: http::HeaderMap,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn finish(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    }
+
+    impl<S> SalvoResponseStream for salvo_http3::server::RequestStream<S, Bytes>
+    where
+        S: salvo_http3::quic::SendStream<Bytes> + Send,
+    {
+        type Error = StreamError;
+
+        async fn send_response(&mut self, response: http::Response<()>) -> Result<(), Self::Error> {
+            Self::send_response(self, response).await
+        }
+
+        async fn send_data(&mut self, data: Bytes) -> Result<(), Self::Error> {
+            Self::send_data(self, data).await
+        }
+
+        async fn send_trailers(&mut self, trailers: http::HeaderMap) -> Result<(), Self::Error> {
+            Self::send_trailers(self, trailers).await
+        }
+
+        async fn finish(&mut self) -> Result<(), Self::Error> {
+            Self::finish(self).await
+        }
+    }
+
+    fn assert_salvo_response_stream<S: SalvoResponseStream>(_: &S) {}
+
+    fn assert_extensions_compatible<T: Send + Sync + Unpin + 'static>(val: T) -> T {
+        let mut ext = http::Extensions::new();
+        ext.insert(Arc::new(val));
+        Arc::into_inner(ext.remove::<Arc<T>>().unwrap()).unwrap()
+    }
 
     timeout(Duration::from_secs(10), async {
         let (server, client) = endpoints();
@@ -513,28 +606,131 @@ async fn salvo_server_builder_and_session_split_preserve_connection_types() {
         qpack::encode_stateless(&mut block, headers).unwrap();
         wire.clear();
         wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
-        let (mut request, _response) = peer.open_bi().await.unwrap();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Data(Bytes::from_static(
+            b"after-split-req",
+        ))));
+        let (mut request, mut response) = peer.open_bi().await.unwrap();
         request.write_all(&wire).await.unwrap();
+        request.finish().unwrap();
 
         let resolver = conn.accept().await.unwrap().unwrap();
         let (head, stream): (
             http::Request<()>,
             salvo_http3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         ) = resolver.resolve_request().await.unwrap();
+        let stream = assert_extensions_compatible(stream);
         let upgrade = ConnectRequest::from_request(&head).unwrap();
         let session: WebTransportSession<h3_quinn::Connection, Bytes> =
             WebTransportSession::accept(upgrade, stream, conn)
                 .await
                 .unwrap();
 
+        // Consume the 200 OK CONNECT response header frame on the client side.
+        assert_eq!(varint(&mut response).await, 1);
+        let hdr_len = varint(&mut response).await as usize;
+        let mut hdr_buf = vec![0; hdr_len];
+        response.read_exact(&mut hdr_buf).await.unwrap();
+
         let (restored_conn, connect_stream) = session.split();
         let restored_conn: Mutex<salvo_http3::server::Connection<h3_quinn::Connection, Bytes>> =
             restored_conn;
-        let _connect_stream: salvo_http3::webtransport::server::SplitConnectStream<
-            h3_quinn::BidiStream<Bytes>,
-            Bytes,
-        > = connect_stream;
+        let connect_stream: salvo_http3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes> =
+            assert_extensions_compatible(connect_stream);
+        assert_eq!(connect_stream.id(), connect_stream.send_id());
+
+        // Exercise splitting and driving the rejoined RequestStream in both directions
+        // through Salvo's `H3RequestStream` and `ResponseStream` trait adapters.
+        let (mut connect_tx, connect_rx) = connect_stream.split();
+        assert_salvo_response_stream(&connect_tx);
+        let mut connect_rx = assert_extensions_compatible(connect_rx);
+        let mut received = BytesMut::new();
+        while let Some(mut chunk) =
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_data(&mut connect_rx, cx))
+                .await
+                .unwrap()
+        {
+            received.put(chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(&received[..], b"after-split-req");
+        assert!(
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_trailers(&mut connect_rx, cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        SalvoH3RequestStream::stop_sending(&mut connect_rx, Code::H3_NO_ERROR);
+
+        SalvoResponseStream::send_data(&mut connect_tx, Bytes::from_static(b"after-split-resp"))
+            .await
+            .unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-wt-split", "ok".parse().unwrap());
+        SalvoResponseStream::send_trailers(&mut connect_tx, trailers)
+            .await
+            .unwrap();
+        SalvoResponseStream::finish(&mut connect_tx).await.unwrap();
+
+        assert_eq!(varint(&mut response).await, 0); // DATA frame
+        let data_len = varint(&mut response).await as usize;
+        let mut data_buf = vec![0; data_len];
+        response.read_exact(&mut data_buf).await.unwrap();
+        assert_eq!(data_buf, b"after-split-resp");
+        assert_eq!(varint(&mut response).await, 1); // trailing HEADERS frame
+        let trailer_len = varint(&mut response).await as usize;
+        let mut trailer_buf = vec![0; trailer_len];
+        response.read_exact(&mut trailer_buf).await.unwrap();
+        assert!(response.read(&mut [0u8; 1]).await.unwrap().is_none());
+
+        // Also exercise an ordinary HTTP/3 request on the restored connection.
         let mut restored_conn = restored_conn.into_inner().unwrap();
+        let get_headers = Header::request(
+            Method::GET,
+            "https://localhost/health".parse().unwrap(),
+            http::HeaderMap::new(),
+            http::Extensions::new(),
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, get_headers).unwrap();
+        wire.clear();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut get_req, mut get_resp) = peer.open_bi().await.unwrap();
+        get_req.write_all(&wire).await.unwrap();
+        get_req.finish().unwrap();
+
+        let get_resolver = restored_conn.accept().await.unwrap().unwrap();
+        let (_get_head, get_stream) = get_resolver.resolve_request().await.unwrap();
+        let (mut get_tx, mut get_rx) = get_stream.split();
+        assert!(
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_data(&mut get_rx, cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        SalvoResponseStream::send_response(
+            &mut get_tx,
+            http::Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        SalvoResponseStream::finish(&mut get_tx).await.unwrap();
+        assert_eq!(varint(&mut get_resp).await, 1); // HEADERS frame
+        let get_hdr_len = varint(&mut get_resp).await as usize;
+        let mut get_hdr_buf = vec![0; get_hdr_len];
+        get_resp.read_exact(&mut get_hdr_buf).await.unwrap();
+        let decoded_get = qpack::decode_stateless(&mut get_hdr_buf.as_slice(), 4096).unwrap();
+        assert_eq!(
+            Header::try_from(decoded_get.fields)
+                .unwrap()
+                .into_response_parts()
+                .unwrap()
+                .0,
+            StatusCode::NO_CONTENT
+        );
+
         restored_conn.shutdown(0).await.unwrap();
     })
     .await

@@ -553,6 +553,8 @@ struct SendGate {
     blocked: bool,
     waiter: Option<Waker>,
     reset_code: Option<u64>,
+    sent: BytesMut,
+    finished: bool,
 }
 
 type StopSendingLog = Arc<Mutex<Vec<(u64, u64)>>>;
@@ -650,13 +652,21 @@ impl quic::SendStream<Bytes> for MockStream {
         Poll::Ready(Ok(()))
     }
 
-    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, _: T) -> Result<(), StreamErrorIncoming> {
+    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
+        if let Some(send_gate) = &self.send_gate {
+            let mut buf = data.into();
+            let bytes = buf.copy_to_bytes(buf.remaining());
+            send_gate.lock().unwrap().sent.extend_from_slice(&bytes);
+        }
         Ok(())
     }
 
     fn poll_finish(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if self.id == 12 {
             return Poll::Pending;
+        }
+        if let Some(send_gate) = &self.send_gate {
+            send_gate.lock().unwrap().finished = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -1542,10 +1552,9 @@ fn stalled_uni_headers_preserve_critical_headroom_and_expire_zero_byte_slots() {
             "timed out waiting for stalled 0-byte uni header slots to expire"
         );
     };
-    assert_eq!(
-        stopped_zero.lock().unwrap().len(),
-        6,
-        "all 6 stalled 0-byte uni streams must receive STOP_SENDING upon header timeout"
+    assert!(
+        !stopped_zero.lock().unwrap().is_empty(),
+        "at least one stalled 0-byte uni stream must expire to unblock SETTINGS"
     );
 
     let (sid, mut wt_uni) = ready(session.incoming().accept_uni()).unwrap().unwrap();
@@ -1554,4 +1563,136 @@ fn stalled_uni_headers_preserve_critical_headroom_and_expire_zero_byte_slots() {
         panic!("expected payload from WebTransport uni stream queued behind stalled streams");
     };
     assert_eq!(payload.chunk(), b"hello");
+
+    // Keep driving uni acceptance until any remaining staggered 40ms deadlines elapse.
+    let mut sweep_fut = std::pin::pin!(session.incoming().accept_uni());
+    while stopped_zero.lock().unwrap().len() < 6 {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed out waiting for remaining stalled 0-byte uni streams to receive STOP_SENDING"
+        );
+        assert!(sweep_fut.as_mut().poll(&mut cx).is_pending());
+        if stopped_zero.lock().unwrap().len() == 6 {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+    assert_eq!(
+        stopped_zero.lock().unwrap().len(),
+        6,
+        "all 6 stalled 0-byte uni streams must receive STOP_SENDING upon header timeout"
+    );
+}
+
+fn block_on_thread<T>(future: impl Future<Output = T>) -> T {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[test]
+fn concurrent_drain_and_close_across_threads_never_lose_send_slot_or_close_capsule() {
+    for iter in 0..400u32 {
+        let mut transport = configured_transport();
+        let recv_gate = transport.control.clone();
+        let send_gate = Arc::new(Mutex::new(SendGate::default()));
+        let mut request = http_stream(0, true);
+        request.gate = Some(recv_gate);
+        request.send_gate = Some(send_gate.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = Arc::new(ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap());
+
+        let barrier = std::sync::Barrier::new(3);
+        let (drain1_res, drain2_res, close_res) = std::thread::scope(|s| {
+            let s1 = session.clone();
+            let b1 = &barrier;
+            let t1 = s.spawn(move || {
+                b1.wait();
+                block_on_thread(s1.drain_session())
+            });
+
+            let s2 = session.clone();
+            let b2 = &barrier;
+            let t2 = s.spawn(move || {
+                b2.wait();
+                if iter % 2 == 0 {
+                    std::thread::yield_now();
+                }
+                block_on_thread(s2.drain_session())
+            });
+
+            let s3 = session.clone();
+            let b3 = &barrier;
+            let t3 = s.spawn(move || {
+                b3.wait();
+                for _ in 0..(iter % 4) {
+                    std::thread::yield_now();
+                }
+                block_on_thread(s3.close_session(2026 + iter, "bye"))
+            });
+
+            (t1.join().unwrap(), t2.join().unwrap(), t3.join().unwrap())
+        });
+
+        assert!(
+            close_res.is_ok(),
+            "iteration {iter}: close_session failed concurrently with drain_session: {close_res:?}"
+        );
+        for (idx, res) in [(1, drain1_res), (2, drain2_res)] {
+            match res {
+                Ok(()) => {}
+                Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    ..
+                }) => {}
+                other => panic!(
+                    "iteration {iter}: drain_session #{idx} returned unexpected error: {other:?}"
+                ),
+            }
+        }
+        assert_eq!(ready(session.closed()), SessionClose::Local);
+
+        // Verify the wire output recorded on the CONNECT send stream ended with
+        // the CLOSE_WEBTRANSPORT_SESSION capsule and stream FIN.
+        let gate = send_gate.lock().unwrap();
+        assert!(
+            gate.finished,
+            "iteration {iter}: CONNECT send stream was not finished"
+        );
+        assert!(
+            gate.reset_code.is_none(),
+            "iteration {iter}: CONNECT send stream was unexpectedly reset: {:?}",
+            gate.reset_code
+        );
+        let mut wire = gate.sent.clone().freeze();
+        let mut capsule_payload = BytesMut::new();
+        while wire.has_remaining() {
+            let frame_type = VarInt::decode(&mut wire).unwrap().into_inner();
+            let frame_len = VarInt::decode(&mut wire).unwrap().into_inner() as usize;
+            let payload = wire.copy_to_bytes(frame_len);
+            if frame_type == 0 {
+                capsule_payload.extend_from_slice(&payload);
+            }
+        }
+        let mut parser = CapsuleParser::default();
+        let mut saw_drain = false;
+        parser
+            .feed(&mut capsule_payload.freeze(), &mut saw_drain)
+            .expect("valid outbound capsule stream");
+        assert_eq!(
+            parser.finish().expect("complete outbound capsule stream"),
+            Some((2026 + iter, "bye".to_string()))
+        );
+    }
 }

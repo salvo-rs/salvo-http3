@@ -9,9 +9,10 @@
 #![deny(missing_docs)]
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,13 +22,12 @@ use h3::error::{Code, ConnectionError, StreamError};
 use h3::frame::FrameStream;
 use h3::proto::varint::VarInt;
 use h3::quic::{self, ConnectionErrorIncoming, OpenStreams, StreamErrorIncoming, StreamId};
-pub use h3::server::RequestStream;
 use h3::stream::BufRecvStream;
 use h3::webtransport::SessionId;
 use h3::{ConnectionState, SharedState};
 use h3_datagram::datagram_handler::{DatagramReader, DatagramSender, HandleDatagramsExt};
 use h3_datagram::quic_traits::DatagramConnectionExt;
-use http::Request;
+use http::{HeaderMap, Request, Response};
 
 const WEBTRANSPORT_UNI_STREAM_TYPE: u64 = 0x54;
 const MAX_EXTRA_PENDING_UNI: usize = 64;
@@ -277,7 +277,397 @@ where
     pub async fn resolve_request(
         self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        self.inner.resolve_request().await
+        let (request, stream) = self.inner.resolve_request().await?;
+        Ok((request, RequestStream::from_h3(stream)))
+    }
+}
+
+type BoxStreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>;
+
+trait ErasedSend<B>: Send {
+    fn send_response(&mut self, resp: Response<()>) -> BoxStreamFuture<'_>;
+    fn send_data(&mut self, buf: B) -> BoxStreamFuture<'_>;
+    fn stop_stream(&mut self, error_code: Code);
+    fn send_trailers(&mut self, trailers: HeaderMap) -> BoxStreamFuture<'_>;
+    fn finish(&mut self) -> BoxStreamFuture<'_>;
+}
+
+impl<S, B> ErasedSend<B> for h3::server::RequestStream<S, B>
+where
+    S: quic::SendStream<B> + Send,
+    B: Buf + Send,
+{
+    fn send_response(&mut self, resp: Response<()>) -> BoxStreamFuture<'_> {
+        Box::pin(Self::send_response(self, resp))
+    }
+
+    fn send_data(&mut self, buf: B) -> BoxStreamFuture<'_> {
+        Box::pin(Self::send_data(self, buf))
+    }
+
+    fn stop_stream(&mut self, error_code: Code) {
+        Self::stop_stream(self, error_code);
+    }
+
+    fn send_trailers(&mut self, trailers: HeaderMap) -> BoxStreamFuture<'_> {
+        Box::pin(Self::send_trailers(self, trailers))
+    }
+
+    fn finish(&mut self) -> BoxStreamFuture<'_> {
+        Box::pin(Self::finish(self))
+    }
+}
+
+trait ErasedRecv: Send {
+    fn poll_recv_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>>;
+    fn poll_recv_trailers(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, StreamError>>;
+    fn stop_sending(&mut self, error_code: Code);
+}
+
+impl<S, B> ErasedRecv for h3::server::RequestStream<S, B>
+where
+    S: quic::RecvStream + Send,
+    B: Buf + Send,
+{
+    fn poll_recv_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>> {
+        Self::poll_recv_data(self, cx)
+            .map_ok(|opt| opt.map(|mut buf| buf.copy_to_bytes(buf.remaining())))
+    }
+
+    fn poll_recv_trailers(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
+        Self::poll_recv_trailers(self, cx)
+    }
+
+    fn stop_sending(&mut self, error_code: Code) {
+        Self::stop_sending(self, error_code);
+    }
+}
+
+/// Manages request and response transfer for an incoming HTTP/3 request.
+///
+/// Use [`RequestStream`] to receive request body data/trailers and to send the
+/// response headers, body, and trailers. Call [`RequestStream::finish`] to
+/// finalize the response stream.
+pub struct RequestStream<S, B> {
+    inner: RequestStreamInner<S, B>,
+}
+
+enum RequestStreamInner<S, B> {
+    Unified(h3::server::RequestStream<S, B>),
+    Rejoined {
+        shared: Arc<SharedState>,
+        send: Option<Mutex<Box<dyn ErasedSend<B> + Send>>>,
+        recv: Option<Mutex<Box<dyn ErasedRecv + Send>>>,
+        send_id: Option<StreamId>,
+        recv_id: Option<StreamId>,
+    },
+}
+
+impl<S, B> From<h3::server::RequestStream<S, B>> for RequestStream<S, B> {
+    fn from(stream: h3::server::RequestStream<S, B>) -> Self {
+        Self::from_h3(stream)
+    }
+}
+
+impl<S, B> RequestStream<S, B> {
+    pub(crate) fn from_h3(stream: h3::server::RequestStream<S, B>) -> Self {
+        Self {
+            inner: RequestStreamInner::Unified(stream),
+        }
+    }
+
+    pub(crate) fn from_split_halves(
+        shared: Arc<SharedState>,
+        send: RequestStream<S::SendStream, B>,
+        recv: RequestStream<S::RecvStream, B>,
+    ) -> Self
+    where
+        S: quic::BidiStream<B>,
+        S::SendStream: Send + 'static,
+        S::RecvStream: Send + 'static,
+        B: Buf + Send + 'static,
+    {
+        let (send_half, send_id) = match send.inner {
+            RequestStreamInner::Unified(stream) => {
+                let id = stream.send_id();
+                (
+                    Some(Mutex::new(Box::new(stream) as Box<dyn ErasedSend<B> + Send>)),
+                    Some(id),
+                )
+            }
+            RequestStreamInner::Rejoined { send, send_id, .. } => (send, send_id),
+        };
+        let (recv_half, recv_id) = match recv.inner {
+            RequestStreamInner::Unified(stream) => {
+                let id = stream.id();
+                (
+                    Some(Mutex::new(Box::new(stream) as Box<dyn ErasedRecv + Send>)),
+                    Some(id),
+                )
+            }
+            RequestStreamInner::Rejoined { recv, recv_id, .. } => (recv, recv_id),
+        };
+        Self {
+            inner: RequestStreamInner::Rejoined {
+                shared,
+                send: send_half,
+                recv: recv_half,
+                send_id,
+                recv_id,
+            },
+        }
+    }
+}
+
+impl<S, B> ConnectionState for RequestStream<S, B> {
+    fn shared_state(&self) -> &SharedState {
+        match &self.inner {
+            RequestStreamInner::Unified(stream) => stream.shared_state(),
+            RequestStreamInner::Rejoined { shared, .. } => shared,
+        }
+    }
+}
+
+impl<S, B> CloseStream for RequestStream<S, B> {}
+
+impl<S, B> RequestStream<S, B>
+where
+    S: quic::RecvStream,
+    B: Buf,
+{
+    /// Receive data sent from the client.
+    ///
+    /// Returns a chunk of the request body, or `None` if the request body is finished.
+    pub async fn recv_data(&mut self) -> Result<Option<impl Buf + use<S, B>>, StreamError> {
+        poll_fn(|cx| self.poll_recv_data(cx)).await
+    }
+
+    /// Poll for data sent from the client.
+    ///
+    /// Returns a chunk of the request body, or `None` if the request body is finished.
+    pub fn poll_recv_data(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<impl Buf + use<S, B>>, StreamError>> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream
+                .poll_recv_data(cx)
+                .map_ok(|opt| opt.map(|mut buf| buf.copy_to_bytes(buf.remaining()))),
+            RequestStreamInner::Rejoined { recv, .. } => recv
+                .as_mut()
+                .expect("receive half present on RecvStream RequestStream")
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .poll_recv_data(cx),
+        }
+    }
+
+    /// Receive an optional set of trailers for the request.
+    pub async fn recv_trailers(&mut self) -> Result<Option<HeaderMap>, StreamError> {
+        poll_fn(|cx| self.poll_recv_trailers(cx)).await
+    }
+
+    /// Poll for an optional set of trailers for the request.
+    pub fn poll_recv_trailers(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.poll_recv_trailers(cx),
+            RequestStreamInner::Rejoined { recv, .. } => recv
+                .as_mut()
+                .expect("receive half present on RecvStream RequestStream")
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .poll_recv_trailers(cx),
+        }
+    }
+
+    /// Tell the peer to stop sending into the underlying QUIC stream.
+    pub fn stop_sending(&mut self, error_code: Code) {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.stop_sending(error_code),
+            RequestStreamInner::Rejoined { recv, .. } => recv
+                .as_mut()
+                .expect("receive half present on RecvStream RequestStream")
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stop_sending(error_code),
+        }
+    }
+
+    /// Returns the underlying stream ID.
+    pub fn id(&self) -> StreamId {
+        match &self.inner {
+            RequestStreamInner::Unified(stream) => stream.id(),
+            RequestStreamInner::Rejoined { recv_id, .. } => {
+                recv_id.expect("receive stream ID present on RecvStream RequestStream")
+            }
+        }
+    }
+
+    /// Check if this stream was opened during 0-RTT.
+    ///
+    /// See [RFC 8470 Section 5.2](https://www.rfc-editor.org/rfc/rfc8470.html#section-5.2).
+    pub fn is_0rtt(&self) -> bool
+    where
+        S: quic::Is0rtt,
+    {
+        match &self.inner {
+            RequestStreamInner::Unified(stream) => stream.is_0rtt(),
+            RequestStreamInner::Rejoined { .. } => false,
+        }
+    }
+}
+
+impl<S, B> RequestStream<S, B>
+where
+    S: quic::SendStream<B>,
+    B: Buf,
+{
+    /// Send the HTTP/3 response headers.
+    ///
+    /// This should be called before sending any body data with [`RequestStream::send_data`].
+    pub async fn send_response(&mut self, resp: Response<()>) -> Result<(), StreamError> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.send_response(resp).await,
+            RequestStreamInner::Rejoined { send, .. } => {
+                send.as_mut()
+                    .expect("send half present on SendStream RequestStream")
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send_response(resp)
+                    .await
+            }
+        }
+    }
+
+    /// Send some data on the response body.
+    pub async fn send_data(&mut self, buf: B) -> Result<(), StreamError> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.send_data(buf).await,
+            RequestStreamInner::Rejoined { send, .. } => {
+                send.as_mut()
+                    .expect("send half present on SendStream RequestStream")
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send_data(buf)
+                    .await
+            }
+        }
+    }
+
+    /// Stop a stream with an error code.
+    ///
+    /// The code can be [`Code::H3_NO_ERROR`].
+    pub fn stop_stream(&mut self, error_code: Code) {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.stop_stream(error_code),
+            RequestStreamInner::Rejoined { send, .. } => send
+                .as_mut()
+                .expect("send half present on SendStream RequestStream")
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stop_stream(error_code),
+        }
+    }
+
+    /// Send a set of trailers to end the response.
+    ///
+    /// [`RequestStream::finish`] must still be called to finalize a request.
+    pub async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), StreamError> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.send_trailers(trailers).await,
+            RequestStreamInner::Rejoined { send, .. } => {
+                send.as_mut()
+                    .expect("send half present on SendStream RequestStream")
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send_trailers(trailers)
+                    .await
+            }
+        }
+    }
+
+    /// End the response without trailers.
+    ///
+    /// [`RequestStream::finish`] must be called to finalize a request.
+    pub async fn finish(&mut self) -> Result<(), StreamError> {
+        match &mut self.inner {
+            RequestStreamInner::Unified(stream) => stream.finish().await,
+            RequestStreamInner::Rejoined { send, .. } => {
+                send.as_mut()
+                    .expect("send half present on SendStream RequestStream")
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .finish()
+                    .await
+            }
+        }
+    }
+
+    /// Returns the underlying send stream ID.
+    pub fn send_id(&self) -> StreamId {
+        match &self.inner {
+            RequestStreamInner::Unified(stream) => stream.send_id(),
+            RequestStreamInner::Rejoined { send_id, .. } => {
+                send_id.expect("send stream ID present on SendStream RequestStream")
+            }
+        }
+    }
+}
+
+impl<S, B> RequestStream<S, B>
+where
+    S: quic::BidiStream<B>,
+    B: Buf,
+{
+    /// Splits the request stream into send and receive halves so they can be
+    /// driven on different tasks.
+    pub fn split(
+        self,
+    ) -> (
+        RequestStream<S::SendStream, B>,
+        RequestStream<S::RecvStream, B>,
+    ) {
+        match self.inner {
+            RequestStreamInner::Unified(stream) => {
+                let (send, recv) = stream.split();
+                (RequestStream::from_h3(send), RequestStream::from_h3(recv))
+            }
+            RequestStreamInner::Rejoined {
+                shared,
+                send,
+                recv,
+                send_id,
+                recv_id,
+            } => (
+                RequestStream {
+                    inner: RequestStreamInner::Rejoined {
+                        shared: shared.clone(),
+                        send,
+                        recv: None,
+                        send_id,
+                        recv_id: None,
+                    },
+                },
+                RequestStream {
+                    inner: RequestStreamInner::Rejoined {
+                        shared,
+                        send: None,
+                        recv,
+                        send_id: None,
+                        recv_id,
+                    },
+                },
+            ),
+        }
     }
 }
 
