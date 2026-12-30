@@ -1,0 +1,47 @@
+[package]
+name = "salvo-http3-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = true
+debug-assertions = true
+overflow-checks = true
+lto = false
+
+[dependencies]
+bytes = "1"
+h3 = "0.0.9"
+h3-datagram = "0.0.3"
+http = "1"
+libfuzzer-sys = "0.4"
+salvo-http3 = { path = ".." }
+
+[[bin]]
+name = "fuzz_capsules"
+path = "fuzz_targets/fuzz_capsules.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_uni_streams"
+path = "fuzz_targets/fuzz_uni_streams.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_datagrams"
+path = "fuzz_targets/fuzz_datagrams.rs"
+test = true
+doc = false
+bench = false
