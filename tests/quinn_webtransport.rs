@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{Method, StatusCode};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls;
@@ -16,8 +16,8 @@ use salvo_http3::proto::varint::VarInt;
 use salvo_http3::quic::{RecvStream, WriteBuf};
 use salvo_http3::webtransport::SessionId;
 use salvo_http3::webtransport::server::{
-    AcceptedBi, ConnectRequest, ReadDatagramError, SessionClose, WebTransportSession,
-    server_builder,
+    AcceptedBi, CLOSE_WEBTRANSPORT_SESSION_TYPE, ConnectRequest, DRAIN_WEBTRANSPORT_SESSION_TYPE,
+    ReadDatagramError, SessionClose, WebTransportSession, server_builder,
 };
 use salvo_http3::{qpack, quinn as h3_quinn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -69,36 +69,46 @@ async fn varint(stream: &mut quinn::RecvStream) -> u64 {
     VarInt::decode(&mut &buf[..size]).unwrap().into_inner()
 }
 
-async fn with_session(check: impl AsyncFnOnce(&Session, &quinn::Connection)) {
-    timeout(Duration::from_secs(10), async {
-        let (server, client) = endpoints();
-        let connecting = client
-            .connect(server.local_addr().unwrap(), "localhost")
-            .unwrap();
-        let (connected, accepted) =
-            tokio::join!(connecting, async { server.accept().await.unwrap().await });
-        let peer = connected.unwrap();
-        let mut conn = server_builder(8)
-            .build(h3_quinn::Connection::new(accepted.unwrap()))
-            .await
-            .unwrap();
+async fn open_session(
+    consume_first_bi: bool,
+) -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    Session,
+    quinn::Connection,
+    quinn::SendStream,
+    quinn::RecvStream,
+    quinn::SendStream,
+) {
+    let (server, client) = endpoints();
+    let connecting = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let (connected, accepted) =
+        tokio::join!(connecting, async { server.accept().await.unwrap().await });
+    let peer = connected.unwrap();
+    let mut conn = server_builder(8)
+        .build(h3_quinn::Connection::new(accepted.unwrap()))
+        .await
+        .unwrap();
 
-        // h3's client builder cannot advertise WebTransport. Use its frame and
-        // QPACK codecs directly, keeping the control and CONNECT streams open.
-        let mut settings = Settings::default();
-        for id in [
-            SettingId::ENABLE_CONNECT_PROTOCOL,
-            SettingId::H3_DATAGRAM,
-            SettingId::ENABLE_WEBTRANSPORT,
-            SettingId::WEBTRANSPORT_MAX_SESSIONS,
-        ] {
-            settings.insert(id, 1).unwrap();
-        }
-        let mut wire = vec![0]; // HTTP/3 control stream
-        wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
-        let mut control = peer.open_uni().await.unwrap();
-        control.write_all(&wire).await.unwrap();
+    // h3's client builder cannot advertise WebTransport. Use its frame and
+    // QPACK codecs directly, keeping the control and CONNECT streams open.
+    let mut settings = Settings::default();
+    for id in [
+        SettingId::ENABLE_CONNECT_PROTOCOL,
+        SettingId::H3_DATAGRAM,
+        SettingId::ENABLE_WEBTRANSPORT,
+        SettingId::WEBTRANSPORT_MAX_SESSIONS,
+    ] {
+        settings.insert(id, 1).unwrap();
+    }
+    let mut wire = vec![0]; // HTTP/3 control stream
+    wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
+    let mut control = peer.open_uni().await.unwrap();
+    control.write_all(&wire).await.unwrap();
 
+    if consume_first_bi {
         // Consume stream zero so that the CONNECT stream ID (4) and its
         // datagram quarter stream ID (1) cannot be confused.
         let (mut empty, _response) = peer.open_bi().await.unwrap();
@@ -111,37 +121,50 @@ async fn with_session(check: impl AsyncFnOnce(&Session, &quinn::Connection)) {
                 ..
             })
         ));
+    }
 
-        let mut extensions = http::Extensions::new();
-        extensions.insert(Protocol::WEB_TRANSPORT);
-        let headers = Header::request(
-            Method::CONNECT,
-            "https://localhost/session".parse().unwrap(),
-            http::HeaderMap::new(),
-            extensions,
-        )
+    let mut extensions = http::Extensions::new();
+    extensions.insert(Protocol::WEB_TRANSPORT);
+    let headers = Header::request(
+        Method::CONNECT,
+        "https://localhost/session".parse().unwrap(),
+        http::HeaderMap::new(),
+        extensions,
+    )
+    .unwrap();
+    let mut block = Vec::new();
+    qpack::encode_stateless(&mut block, headers).unwrap();
+    wire.clear();
+    wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+    let (mut request, mut response) = peer.open_bi().await.unwrap();
+    request.write_all(&wire).await.unwrap();
+    let resolver = conn.accept().await.unwrap().unwrap();
+    let (head, stream) = resolver.resolve_request().await.unwrap();
+    let upgrade = ConnectRequest::from_request(&head).unwrap();
+    let session = WebTransportSession::accept(upgrade, stream, conn)
+        .await
         .unwrap();
-        let mut block = Vec::new();
-        qpack::encode_stateless(&mut block, headers).unwrap();
-        wire.clear();
-        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
-        let (mut request, mut response) = peer.open_bi().await.unwrap();
-        request.write_all(&wire).await.unwrap();
-        let resolver = conn.accept().await.unwrap().unwrap();
-        let (head, stream) = resolver.resolve_request().await.unwrap();
-        let upgrade = ConnectRequest::from_request(&head).unwrap();
-        let session = WebTransportSession::accept(upgrade, stream, conn)
-            .await
-            .unwrap();
-        assert_eq!(session.session_id(), SessionId::try_from(4).unwrap());
-        assert_eq!(varint(&mut response).await, 1); // HEADERS
-        let size = varint(&mut response).await;
-        assert!(size <= 4096);
-        let mut block = vec![0; size as usize];
-        response.read_exact(&mut block).await.unwrap();
-        let decoded = qpack::decode_stateless(&mut block.as_slice(), 4096).unwrap();
-        let head = Header::try_from(decoded.fields).unwrap();
-        assert_eq!(head.into_response_parts().unwrap().0, StatusCode::OK);
+    let expected_id = if consume_first_bi { 4 } else { 0 };
+    assert_eq!(
+        session.session_id(),
+        SessionId::try_from(expected_id).unwrap()
+    );
+    assert_eq!(varint(&mut response).await, 1); // HEADERS
+    let size = varint(&mut response).await;
+    assert!(size <= 4096);
+    let mut block = vec![0; size as usize];
+    response.read_exact(&mut block).await.unwrap();
+    let decoded = qpack::decode_stateless(&mut block.as_slice(), 4096).unwrap();
+    let head = Header::try_from(decoded.fields).unwrap();
+    assert_eq!(head.into_response_parts().unwrap().0, StatusCode::OK);
+
+    (server, client, session, peer, request, response, control)
+}
+
+async fn with_session(check: impl AsyncFnOnce(&Session, &quinn::Connection)) {
+    timeout(Duration::from_secs(10), async {
+        let (_server, _client, session, peer, mut request, _response, _control) =
+            open_session(true).await;
 
         check(&session, &peer).await;
         request.finish().unwrap();
@@ -209,8 +232,6 @@ async fn empty_bidirectional_stream_does_not_end_dispatch() {
 #[tokio::test]
 async fn empty_unidirectional_streams_with_default_grease() {
     with_session(async |session, peer| {
-        // h3 0.0.9 retains the two-byte stream type's width for the next
-        // varint. Use a legal two-byte encoding of session ID 4 for empty input.
         let mut send = peer.open_uni().await.unwrap();
         send.write_all(b"\x40\x54\x40\x04").await.unwrap();
         send.finish().unwrap();
@@ -242,7 +263,50 @@ async fn empty_unidirectional_streams_with_default_grease() {
 }
 
 #[tokio::test]
-async fn short_id_empty_uni_does_not_block_the_next_stream() {
+async fn short_id_empty_uni_streams_are_delivered_for_zero_and_nonzero_sessions() {
+    // Session ID 0 (first client bidi stream, 1-byte varint 0x00) + empty payload.
+    timeout(Duration::from_secs(10), async {
+        let (_server, _client, session, peer, mut request, _response, _control) =
+            open_session(false).await;
+        assert_eq!(session.session_id(), SessionId::try_from(0).unwrap());
+
+        let mut empty = peer.open_uni().await.unwrap();
+        empty.write_all(b"\x40\x54\x00").await.unwrap();
+        empty.finish().unwrap();
+        let mut next = peer.open_uni().await.unwrap();
+        next.write_all(b"\x40\x54\x00x").await.unwrap();
+        next.finish().unwrap();
+
+        let incoming = session.incoming();
+        let (first_id, mut first_stream) = incoming.accept_uni().await.unwrap().unwrap();
+        assert_eq!(first_id, session.session_id());
+        let (second_id, mut second_stream) = incoming.accept_uni().await.unwrap().unwrap();
+        assert_eq!(second_id, session.session_id());
+
+        // QUIC unidirectional streams may arrive in either order; both MUST be delivered.
+        let mut outcomes = [
+            (first_stream.recv_id().into_inner(), {
+                let mut buf = Vec::new();
+                first_stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            }),
+            (second_stream.recv_id().into_inner(), {
+                let mut buf = Vec::new();
+                second_stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            }),
+        ];
+        outcomes.sort_by_key(|(id, _)| *id);
+        assert_eq!(outcomes[0], (u64::from(empty.id()), Vec::new()));
+        assert_eq!(outcomes[1], (u64::from(next.id()), b"x".to_vec()));
+
+        request.finish().unwrap();
+        assert_eq!(session.closed().await, SessionClose::EndOfStream);
+    })
+    .await
+    .expect("session 0 empty uni stream test stalled");
+
+    // Session ID 4 (1-byte varint 0x04) + empty payload.
     with_session(async |session, peer| {
         let mut empty = peer.open_uni().await.unwrap();
         empty.write_all(b"\x40\x54\x04").await.unwrap();
@@ -251,21 +315,539 @@ async fn short_id_empty_uni_does_not_block_the_next_stream() {
         next.write_all(b"\x40\x54\x04x").await.unwrap();
         next.finish().unwrap();
 
-        // h3 0.0.9 can discard the header-only stream with a one-byte ID.
-        // Allow its delivery after an upstream fix, but always require the
-        // next stream, with its own ID and original payload, to make progress.
         let incoming = session.incoming();
-        let (mut id, mut stream) = incoming.accept_uni().await.unwrap().unwrap();
-        if stream.recv_id().into_inner() == u64::from(empty.id()) {
-            assert_eq!(id, session.session_id());
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
-            (id, stream) = incoming.accept_uni().await.unwrap().unwrap();
-        }
-        assert_eq!(id, session.session_id());
-        assert_eq!(stream.recv_id().into_inner(), u64::from(next.id()));
-        let mut data = Vec::new();
-        stream.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"x");
+        let (first_id, mut first_stream) = incoming.accept_uni().await.unwrap().unwrap();
+        assert_eq!(first_id, session.session_id());
+        let (second_id, mut second_stream) = incoming.accept_uni().await.unwrap().unwrap();
+        assert_eq!(second_id, session.session_id());
+
+        let mut outcomes = [
+            (first_stream.recv_id().into_inner(), {
+                let mut buf = Vec::new();
+                first_stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            }),
+            (second_stream.recv_id().into_inner(), {
+                let mut buf = Vec::new();
+                second_stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            }),
+        ];
+        outcomes.sort_by_key(|(id, _)| *id);
+        assert_eq!(outcomes[0], (u64::from(empty.id()), Vec::new()));
+        assert_eq!(outcomes[1], (u64::from(next.id()), b"x".to_vec()));
     })
     .await;
+}
+
+#[tokio::test]
+async fn capsules_drain_and_close_in_both_directions_over_quinn() {
+    // 1. Client -> Server: fragmented HTTP/3 DATA frames carrying unknown, DRAIN, and CLOSE
+    //    capsules.
+    timeout(Duration::from_secs(10), async {
+        let (_server, _client, session, _peer, mut request, _response, _control) =
+            open_session(false).await;
+
+        let mut capsules = BytesMut::new();
+        // Unknown capsule (0x3333, 4 bytes) to be skipped.
+        VarInt::from_u32(0x3333).encode(&mut capsules);
+        VarInt::from_u32(4).encode(&mut capsules);
+        capsules.put_slice(b"skip");
+        // DRAIN_WEBTRANSPORT_SESSION (0x78ae, length 0).
+        VarInt::try_from(DRAIN_WEBTRANSPORT_SESSION_TYPE)
+            .unwrap()
+            .encode(&mut capsules);
+        VarInt::from_u32(0).encode(&mut capsules);
+        // CLOSE_WEBTRANSPORT_SESSION (0x2843, code 1001, reason "client closing").
+        let reason = b"client closing";
+        VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+            .unwrap()
+            .encode(&mut capsules);
+        VarInt::try_from(4 + reason.len())
+            .unwrap()
+            .encode(&mut capsules);
+        capsules.put_u32(1001);
+        capsules.put_slice(reason);
+
+        let capsules = capsules.freeze();
+        // Split the capsule stream across two separate HTTP/3 DATA frames.
+        let split_at = 7;
+        let mut frame1 = Vec::new();
+        frame1.put(WriteBuf::<Bytes>::from(Frame::Data(
+            capsules.slice(..split_at),
+        )));
+        request.write_all(&frame1).await.unwrap();
+
+        let mut frame2 = Vec::new();
+        frame2.put(WriteBuf::<Bytes>::from(Frame::Data(
+            capsules.slice(split_at..),
+        )));
+        request.write_all(&frame2).await.unwrap();
+        request.finish().unwrap();
+
+        assert!(session.draining().await);
+        assert!(session.is_draining());
+        assert_eq!(session.closed().await, SessionClose::EndOfStream);
+        assert_eq!(
+            session.last_close_capsule(),
+            Some((1001, "client closing".to_string()))
+        );
+    })
+    .await
+    .expect("client->server capsule test stalled");
+
+    // 2. Server -> Client: server sends DRAIN_WEBTRANSPORT_SESSION then CLOSE_WEBTRANSPORT_SESSION.
+    timeout(Duration::from_secs(10), async {
+        let (_server, _client, session, _peer, _request, mut response, _control) =
+            open_session(false).await;
+
+        session.drain_session().await.unwrap();
+        session.close_session(2026, "maintenance").await.unwrap();
+        assert_eq!(session.closed().await, SessionClose::Local);
+
+        // Read all HTTP/3 DATA frames emitted on the CONNECT response body (ignoring GREASE
+        // frames).
+        let mut capsule_stream = BytesMut::new();
+        loop {
+            let mut first = [0u8; 1];
+            match response.read(&mut first).await.unwrap() {
+                None | Some(0) => break,
+                Some(_) => {}
+            }
+            let size = VarInt::encoded_size(first[0]);
+            let mut raw = [0u8; 8];
+            raw[0] = first[0];
+            response.read_exact(&mut raw[1..size]).await.unwrap();
+            let frame_type = VarInt::decode(&mut &raw[..size]).unwrap().into_inner();
+            let frame_len = varint(&mut response).await as usize;
+            let mut payload = vec![0u8; frame_len];
+            response.read_exact(&mut payload).await.unwrap();
+            if frame_type == 0 {
+                // HTTP/3 DATA frame
+                capsule_stream.extend_from_slice(&payload);
+            }
+        }
+
+        let mut buf = capsule_stream.freeze();
+        assert_eq!(
+            VarInt::decode(&mut buf).unwrap().into_inner(),
+            DRAIN_WEBTRANSPORT_SESSION_TYPE
+        );
+        assert_eq!(VarInt::decode(&mut buf).unwrap().into_inner(), 0);
+        assert_eq!(
+            VarInt::decode(&mut buf).unwrap().into_inner(),
+            CLOSE_WEBTRANSPORT_SESSION_TYPE
+        );
+        let close_len = VarInt::decode(&mut buf).unwrap().into_inner() as usize;
+        assert_eq!(close_len, 4 + "maintenance".len());
+        assert_eq!(buf.get_u32(), 2026);
+        assert_eq!(&buf[..], b"maintenance");
+    })
+    .await
+    .expect("server->client capsule test stalled");
+}
+
+#[tokio::test]
+async fn salvo_server_builder_and_session_split_preserve_connection_types() {
+    use std::borrow::Cow;
+    use std::future::{Future, poll_fn};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    use salvo_http3::ConnectionState;
+
+    // Mirror Salvo's `H3RequestStream` and `ResponseStream` trait bounds to lock in
+    // compile-time compatibility with `salvo-core`.
+    trait SalvoH3RequestStream {
+        type Error;
+
+        fn poll_recv_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<impl Buf + use<Self>>, Self::Error>>;
+
+        fn poll_recv_trailers(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>>;
+
+        fn stop_sending(&mut self, error_code: Code);
+    }
+
+    impl<S, B> SalvoH3RequestStream for salvo_http3::server::RequestStream<S, B>
+    where
+        S: salvo_http3::quic::RecvStream,
+        B: Buf,
+    {
+        type Error = StreamError;
+
+        fn poll_recv_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<impl Buf + use<S, B>>, Self::Error>> {
+            Self::poll_recv_data(self, cx)
+        }
+
+        fn poll_recv_trailers(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<http::HeaderMap>, Self::Error>> {
+            Self::poll_recv_trailers(self, cx)
+        }
+
+        fn stop_sending(&mut self, error_code: Code) {
+            Self::stop_sending(self, error_code);
+        }
+    }
+
+    trait SalvoResponseStream {
+        type Error;
+
+        fn send_response(
+            &mut self,
+            response: http::Response<()>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn send_data(
+            &mut self,
+            data: Bytes,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn send_trailers(
+            &mut self,
+            trailers: http::HeaderMap,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        fn finish(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    }
+
+    impl<S> SalvoResponseStream for salvo_http3::server::RequestStream<S, Bytes>
+    where
+        S: salvo_http3::quic::SendStream<Bytes> + Send,
+    {
+        type Error = StreamError;
+
+        async fn send_response(&mut self, response: http::Response<()>) -> Result<(), Self::Error> {
+            Self::send_response(self, response).await
+        }
+
+        async fn send_data(&mut self, data: Bytes) -> Result<(), Self::Error> {
+            Self::send_data(self, data).await
+        }
+
+        async fn send_trailers(&mut self, trailers: http::HeaderMap) -> Result<(), Self::Error> {
+            Self::send_trailers(self, trailers).await
+        }
+
+        async fn finish(&mut self) -> Result<(), Self::Error> {
+            Self::finish(self).await
+        }
+    }
+
+    fn assert_salvo_response_stream<S: SalvoResponseStream>(_: &S) {}
+
+    fn assert_extensions_compatible<T: Send + Sync + Unpin + 'static>(val: T) -> T {
+        let mut ext = http::Extensions::new();
+        ext.insert(Arc::new(val));
+        Arc::into_inner(ext.remove::<Arc<T>>().unwrap()).unwrap()
+    }
+
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+
+        let mut builder: salvo_http3::server::Builder = salvo_http3::server::builder();
+        builder
+            .enable_webtransport(true)
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .max_webtransport_sessions(1)
+            .send_grease(false);
+
+        let mut conn: salvo_http3::server::Connection<h3_quinn::Connection, Bytes> = builder
+            .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        let mut settings = Settings::default();
+        for id in [
+            SettingId::ENABLE_CONNECT_PROTOCOL,
+            SettingId::H3_DATAGRAM,
+            SettingId::ENABLE_WEBTRANSPORT,
+            SettingId::WEBTRANSPORT_MAX_SESSIONS,
+        ] {
+            settings.insert(id, 1).unwrap();
+        }
+        let mut wire = vec![0];
+        wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&wire).await.unwrap();
+
+        poll_fn(|cx| match conn.settings() {
+            Cow::Borrowed(_) => Poll::Ready(()),
+            Cow::Owned(_) => conn.inner.poll_control(cx).map(|res| {
+                res.unwrap();
+            }),
+        })
+        .await;
+
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Protocol::WEB_TRANSPORT);
+        let headers = Header::request(
+            Method::CONNECT,
+            "https://localhost/session".parse().unwrap(),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        wire.clear();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        wire.put(WriteBuf::<Bytes>::from(Frame::Data(Bytes::from_static(
+            b"after-split-req",
+        ))));
+        let (mut request, mut response) = peer.open_bi().await.unwrap();
+        request.write_all(&wire).await.unwrap();
+        request.finish().unwrap();
+
+        let resolver = conn.accept().await.unwrap().unwrap();
+        let (head, stream): (
+            http::Request<()>,
+            salvo_http3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        ) = resolver.resolve_request().await.unwrap();
+        let stream = assert_extensions_compatible(stream);
+        let upgrade = ConnectRequest::from_request(&head).unwrap();
+        let session: WebTransportSession<h3_quinn::Connection, Bytes> =
+            WebTransportSession::accept(upgrade, stream, conn)
+                .await
+                .unwrap();
+
+        // Consume the 200 OK CONNECT response header frame on the client side.
+        assert_eq!(varint(&mut response).await, 1);
+        let hdr_len = varint(&mut response).await as usize;
+        let mut hdr_buf = vec![0; hdr_len];
+        response.read_exact(&mut hdr_buf).await.unwrap();
+
+        let (restored_conn, connect_stream) = session.split();
+        let restored_conn: Mutex<salvo_http3::server::Connection<h3_quinn::Connection, Bytes>> =
+            restored_conn;
+        let connect_stream: salvo_http3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes> =
+            assert_extensions_compatible(connect_stream);
+        assert_eq!(connect_stream.id(), connect_stream.send_id());
+        assert!(!connect_stream.is_0rtt());
+
+        // Exercise splitting and driving the rejoined RequestStream in both directions
+        // through Salvo's `H3RequestStream` and `ResponseStream` trait adapters.
+        let (mut connect_tx, connect_rx) = connect_stream.split();
+        assert!(!connect_rx.is_0rtt());
+        assert_salvo_response_stream(&connect_tx);
+        let mut connect_rx = assert_extensions_compatible(connect_rx);
+        let mut received = BytesMut::new();
+        while let Some(mut chunk) =
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_data(&mut connect_rx, cx))
+                .await
+                .unwrap()
+        {
+            received.put(chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(&received[..], b"after-split-req");
+        assert!(
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_trailers(&mut connect_rx, cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        SalvoH3RequestStream::stop_sending(&mut connect_rx, Code::H3_NO_ERROR);
+
+        SalvoResponseStream::send_data(&mut connect_tx, Bytes::from_static(b"after-split-resp"))
+            .await
+            .unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-wt-split", "ok".parse().unwrap());
+        SalvoResponseStream::send_trailers(&mut connect_tx, trailers)
+            .await
+            .unwrap();
+        SalvoResponseStream::finish(&mut connect_tx).await.unwrap();
+
+        assert_eq!(varint(&mut response).await, 0); // DATA frame
+        let data_len = varint(&mut response).await as usize;
+        let mut data_buf = vec![0; data_len];
+        response.read_exact(&mut data_buf).await.unwrap();
+        assert_eq!(data_buf, b"after-split-resp");
+        assert_eq!(varint(&mut response).await, 1); // trailing HEADERS frame
+        let trailer_len = varint(&mut response).await as usize;
+        let mut trailer_buf = vec![0; trailer_len];
+        response.read_exact(&mut trailer_buf).await.unwrap();
+        assert!(response.read(&mut [0u8; 1]).await.unwrap().is_none());
+
+        // Also exercise an ordinary HTTP/3 request on the restored connection.
+        let mut restored_conn = restored_conn.into_inner().unwrap();
+        let get_headers = Header::request(
+            Method::GET,
+            "https://localhost/health".parse().unwrap(),
+            http::HeaderMap::new(),
+            http::Extensions::new(),
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, get_headers).unwrap();
+        wire.clear();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut get_req, mut get_resp) = peer.open_bi().await.unwrap();
+        get_req.write_all(&wire).await.unwrap();
+        get_req.finish().unwrap();
+
+        let get_resolver = restored_conn.accept().await.unwrap().unwrap();
+        let (_get_head, get_stream) = get_resolver.resolve_request().await.unwrap();
+        let (mut get_tx, mut get_rx) = get_stream.split();
+        assert!(
+            poll_fn(|cx| SalvoH3RequestStream::poll_recv_data(&mut get_rx, cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        SalvoResponseStream::send_response(
+            &mut get_tx,
+            http::Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        SalvoResponseStream::finish(&mut get_tx).await.unwrap();
+        assert_eq!(varint(&mut get_resp).await, 1); // HEADERS frame
+        let get_hdr_len = varint(&mut get_resp).await as usize;
+        let mut get_hdr_buf = vec![0; get_hdr_len];
+        get_resp.read_exact(&mut get_hdr_buf).await.unwrap();
+        let decoded_get = qpack::decode_stateless(&mut get_hdr_buf.as_slice(), 4096).unwrap();
+        assert_eq!(
+            Header::try_from(decoded_get.fields)
+                .unwrap()
+                .into_response_parts()
+                .unwrap()
+                .0,
+            StatusCode::NO_CONTENT
+        );
+
+        restored_conn.shutdown(0).await.unwrap();
+    })
+    .await
+    .expect("salvo API contract check stalled");
+}
+
+#[tokio::test]
+async fn stalled_zero_byte_uni_streams_expire_without_blocking_settings_over_quinn() {
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+
+        let mut builder = server_builder(2);
+        builder.uni_header_timeout(Duration::from_millis(60));
+        let mut conn = builder
+            .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        // Peer opens `pending_limit()` (2 + 4 = 6) unidirectional streams and
+        // sends 1 byte? Wait: in QUIC (RFC 9000), a peer-opened stream is not
+        // transmitted on the wire until either >= 1 byte or FIN or MAX_STREAM_DATA/
+        // STREAM frame is sent! Let's test BOTH:
+        // - 6 streams sending a 1-byte incomplete varint prefix `0x40` (stalled mid-type) followed
+        //   by SETTINGS and CONNECT + WebTransport uni!
+        let mut stalled_streams = Vec::new();
+        for _ in 0..8 {
+            let mut s = peer.open_uni().await.unwrap();
+            s.write_all(b"\x40").await.unwrap();
+            stalled_streams.push(s);
+        }
+
+        // Now open the HTTP/3 control stream (SETTINGS) and WebTransport CONNECT!
+        let mut settings = Settings::default();
+        for id in [
+            SettingId::ENABLE_CONNECT_PROTOCOL,
+            SettingId::H3_DATAGRAM,
+            SettingId::ENABLE_WEBTRANSPORT,
+            SettingId::WEBTRANSPORT_MAX_SESSIONS,
+        ] {
+            settings.insert(id, 1).unwrap();
+        }
+        let mut wire = vec![0];
+        wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&wire).await.unwrap();
+
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Protocol::WEB_TRANSPORT);
+        let headers = Header::request(
+            Method::CONNECT,
+            "https://localhost/session".parse().unwrap(),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        wire.clear();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut request, _response) = peer.open_bi().await.unwrap();
+        request.write_all(&wire).await.unwrap();
+
+        let resolver = conn.accept().await.unwrap().unwrap();
+        let (head, stream) = resolver.resolve_request().await.unwrap();
+        let upgrade = ConnectRequest::from_request(&head).unwrap();
+        let session = WebTransportSession::accept(upgrade, stream, conn)
+            .await
+            .unwrap();
+
+        // Let `uni_header_timeout` (60ms) elapse for the 2 retained `0x40`
+        // streams, then send a valid WebTransport uni stream; `accept_uni`
+        // sweeps the expired pending slots (`STOP_SENDING`) and delivers `wt_uni`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut wt_uni = peer.open_uni().await.unwrap();
+        wt_uni.write_all(b"\x40\x54\x00ok").await.unwrap();
+        wt_uni.finish().unwrap();
+
+        let (sid, mut recv_uni) = session.incoming().accept_uni().await.unwrap().unwrap();
+        assert_eq!(sid, SessionId::try_from(0).unwrap());
+        let mut payload = Vec::new();
+        recv_uni.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"ok");
+
+        // Keep driving server-side unidirectional stream acceptance while waiting
+        // for `STOP_SENDING` on every stalled client stream: on slower/coalesced
+        // UDP stacks (e.g. macOS runners), some of the 8 stalled streams may be
+        // accepted from Quinn during the `accept_uni()` call above, starting their
+        // 60ms header deadline then and requiring the server to keep polling.
+        let drive_server = async {
+            let mut close_fut = std::pin::pin!(session.closed());
+            tokio::select! {
+                biased;
+                close = &mut close_fut => close,
+                res = session.incoming().accept_uni() => {
+                    assert!(res.unwrap().is_none());
+                    close_fut.await
+                }
+            }
+        };
+        let verify_client = async {
+            for s in &mut stalled_streams {
+                assert!(s.stopped().await.unwrap().is_some());
+            }
+            request.finish().unwrap();
+        };
+        let (close_reason, ()) = tokio::join!(drive_server, verify_client);
+        assert_eq!(close_reason, SessionClose::EndOfStream);
+    })
+    .await
+    .expect("stalled uni header timeout test over quinn hung");
 }

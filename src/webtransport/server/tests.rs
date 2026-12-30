@@ -114,34 +114,23 @@ fn empty_stream_then_valid_stream_then_connection_close() {
         BidiStreamHeader::WebTransportBidi(SessionId::try_from(64).unwrap()).into();
     let transport = MockConnection {
         input: [
-            MockStream {
-                id: 72,
-                data: None,
-                gate: None,
-            },
-            MockStream {
-                id: 76,
-                data: Some(owner.copy_to_bytes(owner.remaining())),
-                gate: None,
-            },
-            MockStream {
-                id: 80,
-                data: Some(header.copy_to_bytes(header.remaining())),
-                gate: None,
-            },
+            MockStream::new(72, None),
+            MockStream::new(76, Some(owner.copy_to_bytes(owner.remaining()))),
+            MockStream::new(80, Some(header.copy_to_bytes(header.remaining()))),
         ]
         .into(),
         close_code: Some(Code::H3_NO_ERROR),
         ..Default::default()
     };
     let conn = ready(
-        h3::server::builder()
+        crate::server::builder()
             .enable_webtransport(true)
             .send_grease(false)
             .build(transport),
     )
     .unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::StreamError {
@@ -166,8 +155,9 @@ fn abnormal_connection_close_is_an_error() {
         close_code: Some(Code::H3_INTERNAL_ERROR),
         ..Default::default()
     };
-    let conn = ready(h3::server::builder().send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let conn = ready(crate::server::builder().send_grease(false).build(transport)).unwrap();
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     assert!(matches!(
         ready(incoming.accept_bi()),
         Err(StreamError::ConnectionError(_))
@@ -200,11 +190,7 @@ fn settings_stream(webtransport: bool, datagram: bool) -> MockStream {
     let mut frame: WriteBuf<&'static [u8]> = Frame::Settings(settings).into();
     let mut data = vec![0]; // HTTP/3 control stream type
     data.extend_from_slice(&frame.copy_to_bytes(frame.remaining()));
-    MockStream {
-        id: 2,
-        data: Some(data.into()),
-        gate: None,
-    }
+    MockStream::new(2, Some(data.into()))
 }
 
 fn http_stream(id: u64, connect: bool) -> MockStream {
@@ -226,11 +212,7 @@ fn http_stream(id: u64, connect: bool) -> MockStream {
     let mut body = Vec::new();
     h3::qpack::encode_stateless(&mut body, header).unwrap();
     let mut frame: WriteBuf<&'static [u8]> = Frame::Headers(body.into()).into();
-    MockStream {
-        id,
-        data: Some(frame.copy_to_bytes(frame.remaining())),
-        gate: None,
-    }
+    MockStream::new(id, Some(frame.copy_to_bytes(frame.remaining())))
 }
 
 async fn handshake(
@@ -273,11 +255,7 @@ fn delayed_settings_still_validate_capabilities_and_propagate_control_errors() {
         (settings_stream(false, true), Code::H3_SETTINGS_ERROR),
         (settings_stream(true, false), Code::H3_SETTINGS_ERROR),
         (
-            MockStream {
-                id: 2,
-                data: Some(Bytes::from_static(&[0, 1, 0])),
-                gate: None,
-            },
+            MockStream::new(2, Some(Bytes::from_static(&[0, 1, 0]))),
             Code::H3_MISSING_SETTINGS,
         ),
     ] {
@@ -321,13 +299,12 @@ fn uni_accept_is_woken_regardless_of_poll_order_or_bi_cancellation() {
         let mut bi = (!cancel).then_some(bi);
         let mut header: WriteBuf<&'static [u8]> =
             UniStreamHeader::WebTransportUni(session.session_id()).into();
-        input.lock().unwrap().deliver(MockStream {
-            id: 6,
-            data: Some(Bytes::from(
+        input.lock().unwrap().deliver(MockStream::new(
+            6,
+            Some(Bytes::from(
                 [header.copy_to_bytes(header.remaining()).as_ref(), b"x"].concat(),
             )),
-            gate: None,
-        });
+        ));
         assert_eq!(b.fired(), !cancel);
         if let Some(bi) = bi.as_mut() {
             assert!(bi.as_mut().poll(&mut cb).is_pending());
@@ -457,11 +434,7 @@ impl OpenStreams<Bytes> for MockConnection {
     ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
         let id = 3 + self.next_uni_id;
         self.next_uni_id += 4;
-        Poll::Ready(Ok(MockStream {
-            id,
-            data: None,
-            gate: None,
-        }))
+        Poll::Ready(Ok(MockStream::new(id, None)))
     }
 
     fn close(&mut self, _: Code, _: &[u8]) {}
@@ -488,11 +461,7 @@ impl MockOpener {
             waker.clone_from(cx.waker());
             return Poll::Pending;
         }
-        Poll::Ready(Ok(MockStream {
-            id: base + slot as u64 * 4,
-            data: None,
-            gate: None,
-        }))
+        Poll::Ready(Ok(MockStream::new(base + slot as u64 * 4, None)))
     }
 }
 
@@ -566,20 +535,80 @@ impl SendStreamUnframed<Bytes> for MockStream {
 struct Gate {
     open: bool,
     reset: bool,
+    extra_data: Option<Bytes>,
     waiter: Option<Waker>,
 }
 
 impl Gate {
     fn release(&mut self) {
         self.open = true;
-        self.waiter.take().unwrap().wake();
+        if let Some(waiter) = self.waiter.take() {
+            waiter.wake();
+        }
     }
 }
+
+#[derive(Default)]
+struct SendGate {
+    blocked: bool,
+    finish_blocked: bool,
+    waiter: Option<Waker>,
+    reset_code: Option<u64>,
+    sent: BytesMut,
+    finished: bool,
+}
+
+type StopSendingLog = Arc<Mutex<Vec<(u64, u64)>>>;
 
 struct MockStream {
     id: u64,
     data: Option<Bytes>,
+    is_0rtt: bool,
+    stay_open: bool,
+    gate_after_initial: bool,
     gate: Option<Arc<Mutex<Gate>>>,
+    send_gate: Option<Arc<Mutex<SendGate>>>,
+    stop_sending_codes: Option<StopSendingLog>,
+}
+
+impl MockStream {
+    fn new(id: u64, data: Option<Bytes>) -> Self {
+        Self {
+            id,
+            data,
+            is_0rtt: false,
+            stay_open: false,
+            gate_after_initial: false,
+            gate: None,
+            send_gate: None,
+            stop_sending_codes: None,
+        }
+    }
+}
+
+impl quic::Is0rtt for MockStream {
+    fn is_0rtt(&self) -> bool {
+        self.is_0rtt
+    }
+}
+
+impl quic::BidiStream<Bytes> for MockStream {
+    type SendStream = MockStream;
+    type RecvStream = MockStream;
+
+    fn split(mut self) -> (Self::SendStream, Self::RecvStream) {
+        let send = MockStream {
+            id: self.id,
+            data: None,
+            is_0rtt: self.is_0rtt,
+            stay_open: false,
+            gate_after_initial: false,
+            gate: None,
+            send_gate: self.send_gate.take(),
+            stop_sending_codes: None,
+        };
+        (send, self)
+    }
 }
 
 impl quic::RecvStream for MockStream {
@@ -590,7 +619,7 @@ impl quic::RecvStream for MockStream {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
         if let Some(gate) = &self.gate
-            && (self.id != 0 || self.data.is_none())
+            && ((!self.gate_after_initial && self.id != 0) || self.data.is_none())
         {
             let mut gate = gate.lock().unwrap();
             if !gate.open {
@@ -602,15 +631,22 @@ impl quic::RecvStream for MockStream {
                     error_code: Code::H3_REQUEST_CANCELLED.value(),
                 }));
             }
+            if let Some(extra) = gate.extra_data.take() {
+                return Poll::Ready(Ok(Some(extra)));
+            }
         }
-        // The control stream stays open after SETTINGS.
-        if self.id == 2 && self.data.is_none() {
+        // The control stream (and explicitly stalled partial-header streams) stays open.
+        if (self.id == 2 || self.stay_open) && self.data.is_none() {
             return Poll::Pending;
         }
         Poll::Ready(Ok(self.data.take()))
     }
 
-    fn stop_sending(&mut self, _: u64) {}
+    fn stop_sending(&mut self, code: u64) {
+        if let Some(recorded) = &self.stop_sending_codes {
+            recorded.lock().unwrap().push((self.id, code));
+        }
+    }
 
     fn recv_id(&self) -> StreamId {
         StreamId::try_from(self.id).unwrap()
@@ -618,17 +654,37 @@ impl quic::RecvStream for MockStream {
 }
 
 impl quic::SendStream<Bytes> for MockStream {
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        if let Some(send_gate) = &self.send_gate {
+            let mut gate = send_gate.lock().unwrap();
+            if gate.blocked {
+                gate.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
-    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, _: T) -> Result<(), StreamErrorIncoming> {
+    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
+        if let Some(send_gate) = &self.send_gate {
+            let mut buf = data.into();
+            let bytes = buf.copy_to_bytes(buf.remaining());
+            send_gate.lock().unwrap().sent.extend_from_slice(&bytes);
+        }
         Ok(())
     }
 
-    fn poll_finish(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+    fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if self.id == 12 {
             return Poll::Pending;
+        }
+        if let Some(send_gate) = &self.send_gate {
+            let mut gate = send_gate.lock().unwrap();
+            if gate.finish_blocked {
+                gate.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            gate.finished = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -637,8 +693,13 @@ impl quic::SendStream<Bytes> for MockStream {
         assert!(
             code == Code::H3_REQUEST_INCOMPLETE.value()
                 || code == Code::H3_REQUEST_CANCELLED.value()
+                || code == Code::H3_MESSAGE_ERROR.value()
+                || code == Code::H3_INTERNAL_ERROR.value()
                 || code == WT_SESSION_GONE
         );
+        if let Some(send_gate) = &self.send_gate {
+            send_gate.lock().unwrap().reset_code = Some(code);
+        }
     }
 
     fn send_id(&self) -> StreamId {
@@ -670,11 +731,19 @@ fn pending_headers_survive_cancellation_and_do_not_hold_up_requests() {
                 .is_pending()
         );
     }
-    incoming.conn.lock().unwrap().inner.conn.input.extend([
-        http_stream(8, false),
-        http_stream(12, true), // 429 finish waits for transport credit
-        http_stream(16, false),
-    ]);
+    incoming
+        .conn
+        .lock()
+        .unwrap()
+        .inner
+        .conn
+        .inner
+        .input
+        .extend([
+            http_stream(8, false),
+            http_stream(12, true), // 429 finish waits for transport credit
+            http_stream(16, false),
+        ]);
     for id in [8, 16, 4] {
         if id == 4 {
             gate.lock().unwrap().release();
@@ -701,7 +770,10 @@ fn pending_work_is_bounded_and_timeout_releases_its_slot() {
     let mut cx = Context::from_waker(&waker);
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert_eq!(incoming.pending.lock().unwrap().len(), 1);
-    assert_eq!(incoming.conn.lock().unwrap().inner.conn.input.len(), 1);
+    assert_eq!(
+        incoming.conn.lock().unwrap().inner.conn.inner.input.len(),
+        1
+    );
     let start = std::time::Instant::now();
     loop {
         std::thread::park_timeout(Duration::from_millis(250));
@@ -785,18 +857,18 @@ fn queued_uni_streams_keep_their_turn_under_continuous_arrivals() {
     let transport = configured_transport();
     let input = transport.incoming.clone();
     let conn = ready(server_builder(3).send_grease(false).build(transport)).unwrap();
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     let mut bi = std::pin::pin!(incoming.accept_bi());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(bi.as_mut().poll(&mut cx).is_pending());
 
     let deliver = |id| {
         let [_, mut header] = headers();
-        input.lock().unwrap().deliver(MockStream {
+        input.lock().unwrap().deliver(MockStream::new(
             id,
-            data: Some(header.copy_to_bytes(header.remaining())),
-            gate: None,
-        });
+            Some(header.copy_to_bytes(header.remaining())),
+        ));
     };
     let next = || {
         let (session, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
@@ -834,18 +906,19 @@ fn builder_advertises_one_session_and_limits_buffered_streams() {
         let [_, mut header] = headers();
         conn.inner
             .conn
+            .inner
             .incoming
             .lock()
             .unwrap()
-            .deliver(MockStream {
+            .deliver(MockStream::new(
                 id,
-                data: Some(header.copy_to_bytes(header.remaining())),
-                gate: None,
-            });
+                Some(header.copy_to_bytes(header.remaining())),
+            ));
         let _ = conn.inner.poll_accept_recv(&mut cx);
     }
-    assert_eq!(conn.inner.accepted_streams_mut().wt_uni_streams.len(), 1);
-    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap());
+    assert_eq!(conn.wt_uni_streams().len(), 1);
+    let shared = conn.inner.shared.clone();
+    let incoming = IncomingStreams::new(conn, SessionId::try_from(68).unwrap(), shared);
     let (_, stream) = ready(incoming.accept_uni()).unwrap().unwrap();
     assert_eq!(
         quic::RecvStream::recv_id(&stream),
@@ -886,13 +959,12 @@ fn foreign_uni_stream_is_skipped_before_session_delivery() {
         (10, session.session_id()),
     ] {
         let mut header: WriteBuf<&'static [u8]> = UniStreamHeader::WebTransportUni(owner).into();
-        input.lock().unwrap().deliver(MockStream {
+        input.lock().unwrap().deliver(MockStream::new(
             id,
-            data: Some(Bytes::from(
+            Some(Bytes::from(
                 [header.copy_to_bytes(header.remaining()).as_ref(), b"x"].concat(),
             )),
-            gate: None,
-        });
+        ));
         let result = accept
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
@@ -903,5 +975,1044 @@ fn foreign_uni_stream_is_skipped_before_session_delivery() {
                 matches!(result, Poll::Ready(Ok(Some((found, _)))) if found == session.session_id())
             );
         }
+    }
+}
+
+#[test]
+fn one_byte_session_id_empty_uni_stream_is_delivered() {
+    let transport = configured_transport();
+    let input = transport.incoming.clone();
+    let session = ready(handshake(transport)).unwrap();
+    assert_eq!(session.session_id(), SessionId::try_from(0).unwrap());
+
+    // Stream type 0x54 (two-byte varint 0x40, 0x54) + 1-byte session ID 0x00 + immediate FIN.
+    input.lock().unwrap().deliver(MockStream::new(
+        6,
+        Some(Bytes::from_static(b"\x40\x54\x00")),
+    ));
+
+    let (id, mut stream) = ready(session.incoming().accept_uni()).unwrap().unwrap();
+    assert_eq!(id, SessionId::try_from(0).unwrap());
+    assert_eq!(
+        quic::RecvStream::recv_id(&stream),
+        StreamId::try_from(6).unwrap()
+    );
+    assert!(matches!(
+        quic::RecvStream::poll_data(&mut stream, &mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(None))
+    ));
+}
+
+#[test]
+fn fragmented_one_byte_session_id_uni_stream_resolves_across_chunks() {
+    struct ChunkedStream {
+        id: u64,
+        chunks: VecDeque<Bytes>,
+        eos: bool,
+    }
+
+    impl quic::RecvStream for ChunkedStream {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                return Poll::Ready(Ok(Some(chunk)));
+            }
+            if self.eos {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn stop_sending(&mut self, _: u64) {}
+
+        fn recv_id(&self) -> StreamId {
+            StreamId::try_from(self.id).unwrap()
+        }
+    }
+
+    struct ChunkedConn(VecDeque<ChunkedStream>);
+
+    impl OpenStreams<Bytes> for ChunkedConn {
+        type BidiStream = MockStream;
+        type SendStream = MockStream;
+
+        fn poll_open_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Pending
+        }
+
+        fn poll_open_send(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Ready(Ok(MockStream::new(3, None)))
+        }
+
+        fn close(&mut self, _: Code, _: &[u8]) {}
+    }
+
+    impl quic::Connection<Bytes> for ChunkedConn {
+        type RecvStream = ChunkedStream;
+        type OpenStreams = Self;
+
+        fn poll_accept_recv(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<ChunkedStream, ConnectionErrorIncoming>> {
+            match self.0.pop_front() {
+                Some(s) => Poll::Ready(Ok(s)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_accept_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
+            Poll::Pending
+        }
+
+        fn opener(&self) -> Self {
+            Self(VecDeque::new())
+        }
+    }
+
+    // First stream has header split 1 byte at a time ([0x40], [0x54], [0x04]) and immediate FIN;
+    // second stream has [0x40, 0x54, 0x3f] (session 63, max 1-byte varint) while still open!
+    let streams = VecDeque::from([
+        ChunkedStream {
+            id: 6,
+            chunks: VecDeque::from([
+                Bytes::from_static(b"\x40"),
+                Bytes::from_static(b"\x54"),
+                Bytes::from_static(b"\x04"),
+            ]),
+            eos: true,
+        },
+        ChunkedStream {
+            id: 10,
+            chunks: VecDeque::from([Bytes::from_static(b"\x40\x54\x3f")]),
+            eos: false,
+        },
+    ]);
+
+    let mut conn = ready(
+        server_builder(8)
+            .send_grease(false)
+            .build(ChunkedConn(streams)),
+    )
+    .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(conn.inner.poll_accept_recv(&mut cx).is_ok());
+    assert_eq!(conn.wt_uni_streams().len(), 2);
+
+    let (first_id, mut first) = conn.wt_uni_streams_mut().pop_front().unwrap();
+    assert_eq!(first_id, SessionId::try_from(4).unwrap());
+    assert!(matches!(
+        quic::RecvStream::poll_data(&mut first, &mut cx),
+        Poll::Ready(Ok(None))
+    ));
+
+    let (second_id, mut second) = conn.wt_uni_streams_mut().pop_front().unwrap();
+    assert_eq!(second_id, SessionId::try_from(63).unwrap());
+    assert!(quic::RecvStream::poll_data(&mut second, &mut cx).is_pending());
+}
+
+#[test]
+fn capsule_parser_handles_fragmented_unknown_drain_and_close_capsules() {
+    let mut wire = BytesMut::new();
+    // Unknown capsule 0x1234 with 5 bytes payload (streaming-skipped).
+    VarInt::from_u32(0x1234).encode(&mut wire);
+    VarInt::from_u32(5).encode(&mut wire);
+    wire.put_slice(b"hello");
+    // DRAIN_WEBTRANSPORT_SESSION (0x78ae, length 0).
+    wire.put_slice(&encode_drain_capsule());
+    // Another unknown capsule with 0-byte payload.
+    VarInt::from_u32(0x21).encode(&mut wire);
+    VarInt::from_u32(0).encode(&mut wire);
+    // CLOSE_WEBTRANSPORT_SESSION (0x2843) with code 4242 and UTF-8 reason.
+    wire.put_slice(&encode_close_capsule(4242, "graceful shutdown").unwrap());
+
+    let mut parser = CapsuleParser::default();
+    let mut saw_drain = false;
+    for byte in wire.freeze().iter().copied() {
+        let single = [byte];
+        let mut slice = &single[..];
+        parser.feed(&mut slice, &mut saw_drain).unwrap();
+    }
+    assert!(saw_drain);
+    assert_eq!(
+        parser.finish().unwrap(),
+        Some((4242, "graceful shutdown".to_string()))
+    );
+}
+
+#[test]
+fn capsule_parser_rejects_oversized_malformed_and_truncated_capsules() {
+    // 1. CLOSE_WEBTRANSPORT_SESSION reason > 1024 bytes is rejected immediately at length varint.
+    let mut oversized = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut oversized);
+    VarInt::try_from(4 + MAX_CLOSE_REASON_BYTES + 1)
+        .unwrap()
+        .encode(&mut oversized);
+    let mut parser = CapsuleParser::default();
+    let mut saw_drain = false;
+    assert!(
+        parser
+            .feed(&mut oversized.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 2. CLOSE_WEBTRANSPORT_SESSION length < 4 (missing 32-bit error code).
+    let mut too_short = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut too_short);
+    VarInt::from_u32(3).encode(&mut too_short);
+    let mut parser = CapsuleParser::default();
+    assert!(
+        parser
+            .feed(&mut too_short.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 3. CLOSE_WEBTRANSPORT_SESSION with invalid UTF-8 reason.
+    let mut bad_utf8 = BytesMut::new();
+    VarInt::try_from(CLOSE_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut bad_utf8);
+    VarInt::from_u32(6).encode(&mut bad_utf8);
+    bad_utf8.put_u32(7);
+    bad_utf8.put_slice(&[0xff, 0xfe]);
+    let mut parser = CapsuleParser::default();
+    assert!(parser.feed(&mut bad_utf8.freeze(), &mut saw_drain).is_err());
+
+    // 4. Trailing byte after CLOSE_WEBTRANSPORT_SESSION.
+    let mut trailing = BytesMut::from(encode_close_capsule(0, "ok").unwrap().as_ref());
+    trailing.put_u8(0);
+    let mut parser = CapsuleParser::default();
+    assert!(parser.feed(&mut trailing.freeze(), &mut saw_drain).is_err());
+
+    // 5. Non-empty DRAIN_WEBTRANSPORT_SESSION.
+    let mut bad_drain = BytesMut::new();
+    VarInt::try_from(DRAIN_WEBTRANSPORT_SESSION_TYPE)
+        .unwrap()
+        .encode(&mut bad_drain);
+    VarInt::from_u32(1).encode(&mut bad_drain);
+    bad_drain.put_u8(0);
+    let mut parser = CapsuleParser::default();
+    assert!(
+        parser
+            .feed(&mut bad_drain.freeze(), &mut saw_drain)
+            .is_err()
+    );
+
+    // 6. Truncated unknown capsule at EOF.
+    let mut truncated = BytesMut::new();
+    VarInt::from_u32(0x5555).encode(&mut truncated);
+    VarInt::from_u32(10).encode(&mut truncated);
+    truncated.put_slice(b"short");
+    let mut parser = CapsuleParser::default();
+    parser
+        .feed(&mut truncated.freeze(), &mut saw_drain)
+        .unwrap();
+    assert!(parser.finish().is_err());
+
+    // 7. Outbound close_session rejects > 1024-byte reason.
+    let huge_reason = "x".repeat(MAX_CLOSE_REASON_BYTES + 1);
+    assert!(matches!(
+        encode_close_capsule(1, &huge_reason),
+        Err(StreamError::StreamError {
+            code: Code::H3_MESSAGE_ERROR,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn connect_stream_parses_capsules_and_outbound_close_ends_session() {
+    // Inbound DRAIN + CLOSE capsules inside HTTP/3 DATA frames on CONNECT stream.
+    let transport = configured_transport();
+    let mut capsule_bytes = BytesMut::new();
+    capsule_bytes.put_slice(&encode_drain_capsule());
+    capsule_bytes.put_slice(&encode_close_capsule(99, "bye").unwrap());
+    let mut data_frame: WriteBuf<Bytes> = Frame::Data(capsule_bytes.freeze()).into();
+
+    let mut connect = http_stream(0, true);
+    let mut connect_bytes = BytesMut::from(connect.data.take().unwrap().as_ref());
+    connect_bytes.put(data_frame.copy_to_bytes(data_frame.remaining()));
+    connect.data = Some(connect_bytes.freeze());
+
+    let mut transport = transport;
+    transport.input.push_front(connect);
+    let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+    let resolver = ready(conn.accept()).unwrap().unwrap();
+    let (req, stream) = ready(resolver.resolve_request()).unwrap();
+    let upgrade = ConnectRequest::from_request(&req).unwrap();
+    let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+    assert!(ready(session.draining()));
+    assert!(session.is_draining());
+    assert_eq!(ready(session.closed()), SessionClose::EndOfStream);
+    assert_eq!(session.last_close_capsule(), Some((99, "bye".to_string())));
+
+    // Outbound drain_session + close_session transitions session to Local closed.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    assert!(!session.is_draining());
+    ready(session.drain_session()).unwrap();
+    assert!(session.is_draining());
+    assert!(ready(session.draining()));
+    ready(session.close_session(7, "server done")).unwrap();
+    assert_eq!(ready(session.closed()), SessionClose::Local);
+    assert!(ready(session.open_uni()).is_err());
+}
+
+#[test]
+fn poisoned_locks_do_not_panic_and_transition_to_error_states() {
+    // 1. Poison `control` lock: `closed()`, `close()`, `last_close_capsule()`, `open_uni()`,
+    //    `split()` do not panic.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = session.control.lock().unwrap();
+        panic!("simulate panic while holding control mutex");
+    }));
+    assert!(session.control.is_poisoned());
+    assert_eq!(ready(session.closed()), SessionClose::StreamError);
+    assert_eq!(session.last_close_capsule(), None);
+    session.close();
+    assert!(ready(session.open_uni()).is_err());
+    let (_conn, _stream) = session.split();
+
+    // 2. Poison `incoming.conn` lock: `accept_uni()`, `accept_bi()`, `open_bi()` return errors
+    //    without panicking.
+    let transport = configured_transport();
+    let session = ready(handshake(transport)).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = session.incoming().conn.lock().unwrap();
+        panic!("simulate panic while holding conn mutex");
+    }));
+    assert!(session.incoming().conn.is_poisoned());
+    assert!(ready(session.incoming().accept_uni()).is_err());
+    assert!(ready(session.incoming().accept_bi()).is_err());
+    assert!(ready(session.open_bi()).is_err());
+}
+
+#[test]
+fn session_split_preserves_connect_stream_is_0rtt_flag() {
+    for expected_0rtt in [false, true] {
+        let mut transport = configured_transport();
+        let mut request = http_stream(0, true);
+        request.is_0rtt = expected_0rtt;
+        request.gate = Some(transport.control.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        assert_eq!(stream.is_0rtt(), expected_0rtt);
+
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+        let (_conn, rejoined) = session.split();
+        assert_eq!(rejoined.is_0rtt(), expected_0rtt);
+
+        let (_tx, rx) = rejoined.split();
+        assert_eq!(rx.is_0rtt(), expected_0rtt);
+    }
+}
+
+#[test]
+fn backpressured_outgoing_capsule_writes_keep_connect_reception_active() {
+    for (send_close, peer_reset) in [(false, false), (true, false), (true, true)] {
+        let mut transport = configured_transport();
+        let recv_gate = transport.control.clone();
+        let send_gate = Arc::new(Mutex::new(SendGate::default()));
+        let mut request = http_stream(0, true);
+        request.gate = Some(recv_gate.clone());
+        request.send_gate = Some(send_gate.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+        // Simulate QUIC send flow-control backpressure on the CONNECT response body.
+        send_gate.lock().unwrap().blocked = true;
+
+        let send_sig = Arc::new(Signal::default());
+        let recv_sig = Arc::new(Signal::default());
+        let send_waker = Waker::from(send_sig.clone());
+        let recv_waker = Waker::from(recv_sig.clone());
+        let mut cx_send = Context::from_waker(&send_waker);
+        let mut cx_recv = Context::from_waker(&recv_waker);
+
+        let mut send_fut: Pin<Box<dyn Future<Output = Result<(), StreamError>>>> = if send_close {
+            Box::pin(session.close_session(1000, "server closing"))
+        } else {
+            Box::pin(session.drain_session())
+        };
+        assert!(
+            send_fut.as_mut().poll(&mut cx_send).is_pending(),
+            "outgoing capsule write should pause on send flow-control backpressure"
+        );
+
+        let mut closed_fut = std::pin::pin!(session.closed());
+        assert!(
+            closed_fut.as_mut().poll(&mut cx_recv).is_pending(),
+            "closed() must remain pending until peer sends close/FIN/reset"
+        );
+
+        // Deliver peer CLOSE_WEBTRANSPORT_SESSION + FIN (or RESET_STREAM) while
+        // the outgoing capsule write is still blocked on flow-control credit.
+        {
+            let mut gate = recv_gate.lock().unwrap();
+            if peer_reset {
+                gate.reset = true;
+            } else {
+                let close_bytes =
+                    encode_close_capsule(4321, "peer closed while send blocked").unwrap();
+                let mut data_frame: WriteBuf<Bytes> = Frame::Data(close_bytes).into();
+                gate.extra_data = Some(data_frame.copy_to_bytes(data_frame.remaining()));
+            }
+            gate.release();
+        }
+
+        assert!(
+            recv_sig.fired(),
+            "peer CONNECT activity must wake closed() even while capsule write is blocked"
+        );
+        let expected_close = if peer_reset {
+            SessionClose::Reset(Code::H3_REQUEST_CANCELLED)
+        } else {
+            SessionClose::EndOfStream
+        };
+        assert_eq!(
+            closed_fut.as_mut().poll(&mut cx_recv),
+            Poll::Ready(expected_close)
+        );
+        if !peer_reset {
+            assert_eq!(
+                session.last_close_capsule(),
+                Some((4321, "peer closed while send blocked".to_string()))
+            );
+        }
+
+        assert!(
+            send_sig.fired(),
+            "peer CONNECT closure must also wake the stalled outgoing capsule write"
+        );
+        assert!(matches!(
+            send_fut.as_mut().poll(&mut cx_send),
+            Poll::Ready(Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                ..
+            }))
+        ));
+        assert_eq!(
+            send_gate.lock().unwrap().reset_code,
+            Some(Code::H3_REQUEST_CANCELLED.value()),
+            "aborted outgoing capsule write must reset the CONNECT send half"
+        );
+    }
+}
+
+#[test]
+fn stalled_uni_headers_preserve_critical_headroom_and_expire_zero_byte_slots() {
+    struct QueuedUniConn {
+        uni_queue: Arc<Mutex<VecDeque<MockStream>>>,
+        uni_waiter: Arc<Mutex<Option<Waker>>>,
+        bidi: VecDeque<MockStream>,
+    }
+
+    impl OpenStreams<Bytes> for QueuedUniConn {
+        type BidiStream = MockStream;
+        type SendStream = MockStream;
+
+        fn poll_open_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Pending
+        }
+
+        fn poll_open_send(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, StreamErrorIncoming>> {
+            Poll::Ready(Ok(MockStream::new(3, None)))
+        }
+
+        fn close(&mut self, _: Code, _: &[u8]) {}
+    }
+
+    impl quic::Connection<Bytes> for QueuedUniConn {
+        type RecvStream = MockStream;
+        type OpenStreams = MockOpener;
+
+        fn poll_accept_recv(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
+            if let Some(stream) = self.uni_queue.lock().unwrap().pop_front() {
+                return Poll::Ready(Ok(stream));
+            }
+            *self.uni_waiter.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn poll_accept_bidi(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<MockStream, ConnectionErrorIncoming>> {
+            match self.bidi.pop_front() {
+                Some(stream) => Poll::Ready(Ok(stream)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn opener(&self) -> MockOpener {
+            MockOpener {
+                waiters: Arc::default(),
+                slot: None,
+            }
+        }
+    }
+
+    impl quic_traits::DatagramConnectionExt<Bytes> for QueuedUniConn {
+        type SendDatagramHandler = MockConnection;
+        type RecvDatagramHandler = MockConnection;
+
+        fn send_datagram_handler(&self) -> MockConnection {
+            unreachable!()
+        }
+
+        fn recv_datagram_handler(&self) -> MockConnection {
+            unreachable!()
+        }
+    }
+
+    // 1) Incomplete `0x40 0x54` extension headers cannot consume the 4 critical headroom slots:
+    //    SETTINGS (`0x00`) still resolves immediately!
+    let stopped = Arc::new(Mutex::new(Vec::new()));
+    let mut initial_uni = VecDeque::new();
+    for i in 0..8 {
+        let mut incomplete_wt = MockStream::new(6 + i * 4, Some(Bytes::from_static(b"\x40\x54")));
+        incomplete_wt.stay_open = true;
+        incomplete_wt.stop_sending_codes = Some(stopped.clone());
+        initial_uni.push_back(incomplete_wt);
+    }
+    initial_uni.push_back(settings_stream(true, true));
+
+    let control = Arc::new(Mutex::new(Gate::default()));
+    let mut connect = http_stream(0, true);
+    connect.gate = Some(control);
+    let transport = QueuedUniConn {
+        uni_queue: Arc::new(Mutex::new(initial_uni)),
+        uni_waiter: Arc::default(),
+        bidi: VecDeque::from([connect]),
+    };
+
+    let mut builder = server_builder(2);
+    builder.send_grease(false);
+    let mut conn = ready(builder.build(transport)).unwrap();
+    let resolver = ready(conn.accept()).unwrap().unwrap();
+    let (req, stream) = ready(resolver.resolve_request()).unwrap();
+    let upgrade = ConnectRequest::from_request(&req).unwrap();
+    let _session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+    assert_eq!(
+        stopped.lock().unwrap().len(),
+        6,
+        "6 excess incomplete 0x54 headers beyond max_buffered_extension_streams (2) must be rejected immediately"
+    );
+
+    // 2) Peer opens `pending_limit()` (2 + 4 = 6) completely silent 0-byte unidirectional streams
+    //    (stalling every pending slot), followed by the HTTP/3 SETTINGS control stream and a valid
+    //    WebTransport uni stream. After `uni_header_timeout` (40ms), the stalled slots expire via
+    //    `stop_sending` and SETTINGS + WebTransport uni delivery succeed!
+    let stopped_zero = Arc::new(Mutex::new(Vec::new()));
+    let stalled_gate = Arc::new(Mutex::new(Gate::default()));
+    let mut zero_byte_queue = VecDeque::new();
+    for i in 0..6 {
+        let mut silent = MockStream::new(6 + i * 4, None);
+        silent.gate = Some(stalled_gate.clone());
+        silent.stop_sending_codes = Some(stopped_zero.clone());
+        zero_byte_queue.push_back(silent);
+    }
+    zero_byte_queue.push_back(settings_stream(true, true));
+    zero_byte_queue.push_back(MockStream::new(
+        34,
+        Some(Bytes::from_static(b"\x40\x54\x00hello")),
+    ));
+
+    let control = Arc::new(Mutex::new(Gate::default()));
+    let mut connect = http_stream(0, true);
+    connect.gate = Some(control);
+    let transport = QueuedUniConn {
+        uni_queue: Arc::new(Mutex::new(zero_byte_queue)),
+        uni_waiter: Arc::default(),
+        bidi: VecDeque::from([connect]),
+    };
+
+    let mut builder = server_builder(2);
+    builder
+        .send_grease(false)
+        .uni_header_timeout(Duration::from_millis(40));
+    let mut conn = ready(builder.build(transport)).unwrap();
+    let resolver = ready(conn.accept()).unwrap().unwrap();
+    let (req, stream) = ready(resolver.resolve_request()).unwrap();
+    let upgrade = ConnectRequest::from_request(&req).unwrap();
+
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut accept_fut = std::pin::pin!(WebTransportSession::accept(upgrade, stream, conn));
+    assert!(
+        accept_fut.as_mut().poll(&mut cx).is_pending(),
+        "accept should initially wait while all 6 pending slots are occupied by 0-byte streams"
+    );
+
+    let start = std::time::Instant::now();
+    let session = loop {
+        std::thread::park_timeout(Duration::from_millis(100));
+        if let Poll::Ready(res) = accept_fut.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed out waiting for stalled 0-byte uni header slots to expire"
+        );
+    };
+    assert!(
+        !stopped_zero.lock().unwrap().is_empty(),
+        "at least one stalled 0-byte uni stream must expire to unblock SETTINGS"
+    );
+
+    let (sid, mut wt_uni) = ready(session.incoming().accept_uni()).unwrap().unwrap();
+    assert_eq!(sid, SessionId::try_from(0).unwrap());
+    let Poll::Ready(Ok(Some(payload))) = quic::RecvStream::poll_data(&mut wt_uni, &mut cx) else {
+        panic!("expected payload from WebTransport uni stream queued behind stalled streams");
+    };
+    assert_eq!(payload.chunk(), b"hello");
+
+    // Keep driving uni acceptance until any remaining staggered 40ms deadlines elapse.
+    let mut sweep_fut = std::pin::pin!(session.incoming().accept_uni());
+    while stopped_zero.lock().unwrap().len() < 6 {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed out waiting for remaining stalled 0-byte uni streams to receive STOP_SENDING"
+        );
+        assert!(sweep_fut.as_mut().poll(&mut cx).is_pending());
+        if stopped_zero.lock().unwrap().len() == 6 {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+    assert_eq!(
+        stopped_zero.lock().unwrap().len(),
+        6,
+        "all 6 stalled 0-byte uni streams must receive STOP_SENDING upon header timeout"
+    );
+
+    // 3) Non-minimal fragmented QUIC varint encodings of critical HTTP/3 stream types (2-byte `0x40
+    //    0x00` Control, 4-byte `0x80 0x00 0x00 0x02` QPACK Encoder, and 8-byte `0xc0 0x00 ... 0x03`
+    //    QPACK Decoder) must retain critical-stream headroom even when
+    //    `non_critical_pending_limit()` is already saturated by incomplete `0x54` WebTransport
+    //    headers, whereas a non-zero multi-byte prefix (`0x41`, `0x80 0x01`) is immediately
+    //    rejected as non-critical.
+    for (ctrl_prefix, ctrl_rest) in [
+        (&b"\x40"[..], &b"\x00"[..]),
+        (&b"\x80\x00"[..], &b"\x00\x00"[..]),
+        (&b"\xc0\x00\x00\x00"[..], &b"\x00\x00\x00\x00"[..]),
+    ] {
+        let stopped_frag = Arc::new(Mutex::new(Vec::new()));
+        let mut frag_queue = VecDeque::new();
+
+        // Fill `non_critical_pending_limit()` (2) with stalled `0x40 0x54` WebTransport streams.
+        for i in 0..2 {
+            let mut incomplete_wt =
+                MockStream::new(6 + i * 4, Some(Bytes::from_static(b"\x40\x54")));
+            incomplete_wt.stay_open = true;
+            incomplete_wt.stop_sending_codes = Some(stopped_frag.clone());
+            frag_queue.push_back(incomplete_wt);
+        }
+
+        // Non-zero multi-byte prefixes (`0x41`, `0x80 0x01`) cannot decode to <= 0x03 and must
+        // be rejected immediately without consuming critical headroom.
+        for (id, non_crit_prefix) in [(14, &b"\x41"[..]), (18, &b"\x80\x01"[..])] {
+            let mut non_crit = MockStream::new(id, Some(Bytes::copy_from_slice(non_crit_prefix)));
+            non_crit.stay_open = true;
+            non_crit.stop_sending_codes = Some(stopped_frag.clone());
+            frag_queue.push_back(non_crit);
+        }
+
+        // Fragmented Control stream (`0x00` encoded in 2, 4, or 8 bytes) + fragmented QPACK
+        // Encoder (`0x40 0x02`) and QPACK Decoder (`0x80 0x00 0x00 0x03`) streams.
+        let mut raw_settings = settings_stream(true, true).data.unwrap();
+        assert_eq!(raw_settings.split_to(1).as_ref(), b"\x00");
+        let mut ctrl_tail = BytesMut::from(ctrl_rest);
+        ctrl_tail.extend_from_slice(&raw_settings);
+
+        let ctrl_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(ctrl_tail.freeze()),
+            waiter: None,
+        }));
+        let mut frag_ctrl = MockStream::new(2, Some(Bytes::copy_from_slice(ctrl_prefix)));
+        frag_ctrl.gate_after_initial = true;
+        frag_ctrl.gate = Some(ctrl_gate.clone());
+        frag_ctrl.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_ctrl);
+
+        let qpack_enc_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x02")),
+            waiter: None,
+        }));
+        let mut frag_qpack_enc = MockStream::new(22, Some(Bytes::from_static(b"\x40")));
+        frag_qpack_enc.stay_open = true;
+        frag_qpack_enc.gate_after_initial = true;
+        frag_qpack_enc.gate = Some(qpack_enc_gate.clone());
+        frag_qpack_enc.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_qpack_enc);
+
+        let qpack_dec_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x00\x03")),
+            waiter: None,
+        }));
+        let mut frag_qpack_dec = MockStream::new(26, Some(Bytes::from_static(b"\x80\x00")));
+        frag_qpack_dec.stay_open = true;
+        frag_qpack_dec.gate_after_initial = true;
+        frag_qpack_dec.gate = Some(qpack_dec_gate.clone());
+        frag_qpack_dec.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_qpack_dec);
+
+        // Also feed an ambiguous `0x40` prefix (stream 30) that later completes its stream-type
+        // varint to `0x54` (WebTransport, still missing session_id): while only `0x40` is read,
+        // it must not be rejected, and once `0x54` arrives it must be immediately rejected as
+        // excess non-critical (`H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED`).
+        let disguised_wt_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x54")),
+            waiter: None,
+        }));
+        let mut disguised_wt = MockStream::new(30, Some(Bytes::from_static(b"\x40")));
+        disguised_wt.stay_open = true;
+        disguised_wt.gate_after_initial = true;
+        disguised_wt.gate = Some(disguised_wt_gate.clone());
+        disguised_wt.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(disguised_wt);
+
+        let connect_gate = Arc::new(Mutex::new(Gate::default()));
+        let mut connect = http_stream(0, true);
+        connect.gate = Some(connect_gate);
+        let transport = QueuedUniConn {
+            uni_queue: Arc::new(Mutex::new(frag_queue)),
+            uni_waiter: Arc::default(),
+            bidi: VecDeque::from([connect]),
+        };
+
+        let mut builder = server_builder(2);
+        builder.send_grease(false);
+        let mut conn = ready(builder.build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut accept_fut = std::pin::pin!(WebTransportSession::accept(upgrade, stream, conn));
+        assert!(
+            accept_fut.as_mut().poll(&mut cx).is_pending(),
+            "accept should wait while fragmented control stream header is still incomplete"
+        );
+
+        let rejected_ids: Vec<u64> = stopped_frag
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(
+            rejected_ids,
+            vec![14, 18],
+            "only non-zero multi-byte prefixes (14, 18) may be rejected; critical candidates (2, 22, 26) must remain in critical headroom"
+        );
+
+        // Deliver the remaining bytes of the Control, QPACK, and disguised-WebTransport headers.
+        disguised_wt_gate.lock().unwrap().release();
+        ctrl_gate.lock().unwrap().release();
+        qpack_enc_gate.lock().unwrap().release();
+        qpack_dec_gate.lock().unwrap().release();
+
+        let Poll::Ready(Ok(session)) = accept_fut.as_mut().poll(&mut cx) else {
+            panic!(
+                "fragmented non-minimal Control stream prefix {ctrl_prefix:?} must complete handshake once remaining bytes arrive"
+            );
+        };
+        // Drive one more uni poll so QPACK (22, 26) forward cleanly to h3 and stream 30 is swept.
+        assert!(
+            std::pin::pin!(session.incoming().accept_uni())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert_eq!(
+            stopped_frag.lock().unwrap().as_slice(),
+            &[
+                (14, Code::H3_STREAM_CREATION_ERROR.value()),
+                (18, Code::H3_STREAM_CREATION_ERROR.value()),
+                (30, Code::H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED.value()),
+            ],
+            "disguised 0x40->0x54 stream (30) must be evicted once revealed, while critical streams (2, 22, 26) must never receive STOP_SENDING"
+        );
+    }
+}
+
+fn block_on_thread<T>(future: impl Future<Output = T>) -> T {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+#[test]
+fn concurrent_drain_and_close_across_threads_never_lose_send_slot_or_close_capsule() {
+    for iter in 0..400u32 {
+        let mut transport = configured_transport();
+        let recv_gate = transport.control.clone();
+        let send_gate = Arc::new(Mutex::new(SendGate::default()));
+        let mut request = http_stream(0, true);
+        request.gate = Some(recv_gate);
+        request.send_gate = Some(send_gate.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = Arc::new(ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap());
+
+        let barrier = std::sync::Barrier::new(3);
+        let (drain1_res, drain2_res, close_res) = std::thread::scope(|s| {
+            let s1 = session.clone();
+            let b1 = &barrier;
+            let t1 = s.spawn(move || {
+                b1.wait();
+                block_on_thread(s1.drain_session())
+            });
+
+            let s2 = session.clone();
+            let b2 = &barrier;
+            let t2 = s.spawn(move || {
+                b2.wait();
+                if iter % 2 == 0 {
+                    std::thread::yield_now();
+                }
+                block_on_thread(s2.drain_session())
+            });
+
+            let s3 = session.clone();
+            let b3 = &barrier;
+            let t3 = s.spawn(move || {
+                b3.wait();
+                for _ in 0..(iter % 4) {
+                    std::thread::yield_now();
+                }
+                block_on_thread(s3.close_session(2026 + iter, "bye"))
+            });
+
+            (t1.join().unwrap(), t2.join().unwrap(), t3.join().unwrap())
+        });
+
+        assert!(
+            close_res.is_ok(),
+            "iteration {iter}: close_session failed concurrently with drain_session: {close_res:?}"
+        );
+        for (idx, res) in [(1, drain1_res), (2, drain2_res)] {
+            match res {
+                Ok(()) => {}
+                Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    ..
+                }) => {}
+                other => panic!(
+                    "iteration {iter}: drain_session #{idx} returned unexpected error: {other:?}"
+                ),
+            }
+        }
+        assert_eq!(ready(session.closed()), SessionClose::Local);
+
+        // Verify the wire output recorded on the CONNECT send stream ended with
+        // the CLOSE_WEBTRANSPORT_SESSION capsule and stream FIN.
+        let gate = send_gate.lock().unwrap();
+        assert!(
+            gate.finished,
+            "iteration {iter}: CONNECT send stream was not finished"
+        );
+        assert!(
+            gate.reset_code.is_none(),
+            "iteration {iter}: CONNECT send stream was unexpectedly reset: {:?}",
+            gate.reset_code
+        );
+        let mut wire = gate.sent.clone().freeze();
+        let mut capsule_payload = BytesMut::new();
+        while wire.has_remaining() {
+            let frame_type = VarInt::decode(&mut wire).unwrap().into_inner();
+            let frame_len = VarInt::decode(&mut wire).unwrap().into_inner() as usize;
+            let payload = wire.copy_to_bytes(frame_len);
+            if frame_type == 0 {
+                capsule_payload.extend_from_slice(&payload);
+            }
+        }
+        let mut parser = CapsuleParser::default();
+        let mut saw_drain = false;
+        parser
+            .feed(&mut capsule_payload.freeze(), &mut saw_drain)
+            .expect("valid outbound capsule stream");
+        assert_eq!(
+            parser.finish().expect("complete outbound capsule stream"),
+            Some((2026 + iter, "bye".to_string()))
+        );
+    }
+}
+
+#[test]
+fn cancelled_close_session_after_send_data_is_terminal_and_blocks_trailing_capsules_or_opens() {
+    for block_on_finish in [true, false] {
+        let mut transport = configured_transport();
+        let recv_gate = transport.control.clone();
+        let send_gate = Arc::new(Mutex::new(SendGate::default()));
+        let stop_sending_log: StopSendingLog = Arc::default();
+        let mut request = http_stream(0, true);
+        request.gate = Some(recv_gate);
+        request.send_gate = Some(send_gate.clone());
+        request.stop_sending_codes = Some(stop_sending_log.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+        // Start a pending `open_uni()` waiting on QUIC stream credit before `close_session()`.
+        let open_sig = Arc::new(Signal::default());
+        let open_waker = Waker::from(open_sig.clone());
+        let mut cx_open = Context::from_waker(&open_waker);
+        let mut opening = Box::pin(session.open_uni());
+        assert!(opening.as_mut().poll(&mut cx_open).is_pending());
+
+        // Block either inside `finish()` (after `send_data()` has already transmitted the CLOSE
+        // capsule) or inside `send_data()`.
+        {
+            let mut gate = send_gate.lock().unwrap();
+            if block_on_finish {
+                gate.finish_blocked = true;
+            } else {
+                gate.blocked = true;
+            }
+        }
+
+        let close_sig = Arc::new(Signal::default());
+        let close_waker = Waker::from(close_sig);
+        let mut cx_close = Context::from_waker(&close_waker);
+        let sent_len_before_cancel = {
+            let mut close_fut = std::pin::pin!(session.close_session(4000, "closing now"));
+            assert!(close_fut.as_mut().poll(&mut cx_close).is_pending());
+
+            if block_on_finish {
+                assert!(
+                    !send_gate.lock().unwrap().sent.is_empty(),
+                    "CLOSE capsule bytes must already be written before finish() pends"
+                );
+            }
+
+            // Even before `close_fut` completes or is dropped, pending stream opens must wake
+            // and reject because the session is now closing.
+            assert!(
+                open_sig.fired(),
+                "initiating close_session must wake pending open_uni()"
+            );
+            assert!(matches!(
+                opening.as_mut().poll(&mut cx_open),
+                Poll::Ready(Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    ..
+                }))
+            ));
+            drop(opening);
+
+            let len = send_gate.lock().unwrap().sent.len();
+            // Cancel `close_fut` by dropping the scope while `finish()` / `send_data()` is pending.
+            len
+        };
+
+        // Dropping the in-flight close operation must abort the CONNECT stream and transition
+        // the session permanently to `SessionClose::Local`.
+        assert_eq!(
+            send_gate.lock().unwrap().reset_code,
+            Some(Code::H3_REQUEST_CANCELLED.value()),
+            "cancelled close_session must reset the CONNECT send stream (block_on_finish={block_on_finish})"
+        );
+        assert_eq!(
+            stop_sending_log.lock().unwrap().as_slice(),
+            &[(0, Code::H3_REQUEST_CANCELLED.value())],
+            "cancelled close_session must send STOP_SENDING on CONNECT recv stream"
+        );
+        assert_eq!(ready(session.closed()), SessionClose::Local);
+
+        // Unblock transport credit and verify subsequent `drain_session()`, `close_session()`,
+        // `open_bi()`, and `open_uni()` all fail immediately without appending any bytes.
+        {
+            let mut gate = send_gate.lock().unwrap();
+            gate.blocked = false;
+            gate.finish_blocked = false;
+        }
+        assert!(matches!(
+            ready(session.drain_session()),
+            Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ready(session.close_session(4001, "retry")),
+            Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                ..
+            })
+        ));
+        assert_eq!(
+            send_gate.lock().unwrap().sent.len(),
+            sent_len_before_cancel,
+            "no trailing DRAIN or duplicate CLOSE bytes may be written after cancelled close_session"
+        );
+        assert!(ready(session.open_bi()).is_err());
+        assert!(ready(session.open_uni()).is_err());
+
+        // `split()` must still succeed cleanly without panicking on an empty `control_send` slot.
+        let (_conn, _stream) = session.split();
     }
 }

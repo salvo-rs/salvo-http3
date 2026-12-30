@@ -2,7 +2,6 @@ use std::fmt;
 
 use bytes::Buf;
 use h3::error::StreamError;
-use h3::server::Connection;
 use h3::webtransport::SessionId;
 use h3::{ConnectionState, SharedState, quic};
 pub use h3_datagram::datagram::Datagram;
@@ -10,10 +9,12 @@ use h3_datagram::datagram_handler::{DatagramReader, HandleDatagramsExt};
 use h3_datagram::quic_traits::{DatagramConnectionExt, RecvDatagram};
 
 use super::WebTransportSession;
+use crate::server::Connection;
 
 impl<C, B> WebTransportSession<C, B>
 where
     C: quic::Connection<B> + DatagramConnectionExt<B>,
+    C::BidiStream: quic::BidiStream<B>,
     Connection<C, B>: HandleDatagramsExt<C, B>,
     B: Buf,
 {
@@ -34,7 +35,13 @@ where
     /// Check [Datagram::stream_id] before delivering a payload to a session.
     /// This reader and [Self::datagram_reader] compete for the same datagrams.
     pub fn connection_datagram_reader(&self) -> DatagramReader<C::RecvDatagramHandler> {
-        self.incoming.conn.lock().unwrap().get_datagram_reader()
+        match self.incoming.conn.lock() {
+            Ok(conn) => conn.get_datagram_reader(),
+            Err(poisoned) => {
+                self.incoming.mark_connection_poisoned();
+                poisoned.into_inner().get_datagram_reader()
+            }
+        }
     }
 }
 

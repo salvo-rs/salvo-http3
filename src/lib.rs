@@ -8,6 +8,7 @@
 pub use h3::*;
 pub use h3_datagram;
 
+pub mod server;
 pub mod webtransport;
 
 #[cfg(feature = "quinn")]
