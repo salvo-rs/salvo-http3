@@ -366,6 +366,7 @@ enum RequestStreamInner<S, B> {
         recv: Option<Mutex<Box<dyn ErasedRecv + Send>>>,
         send_id: Option<StreamId>,
         recv_id: Option<StreamId>,
+        is_0rtt: bool,
     },
 }
 
@@ -386,6 +387,7 @@ impl<S, B> RequestStream<S, B> {
         shared: Arc<SharedState>,
         send: RequestStream<S::SendStream, B>,
         recv: RequestStream<S::RecvStream, B>,
+        is_0rtt: bool,
     ) -> Self
     where
         S: quic::BidiStream<B>,
@@ -420,6 +422,7 @@ impl<S, B> RequestStream<S, B> {
                 recv: recv_half,
                 send_id,
                 recv_id,
+                is_0rtt,
             },
         }
     }
@@ -521,7 +524,7 @@ where
     {
         match &self.inner {
             RequestStreamInner::Unified(stream) => stream.is_0rtt(),
-            RequestStreamInner::Rejoined { .. } => false,
+            RequestStreamInner::Rejoined { is_0rtt, .. } => *is_0rtt,
         }
     }
 }
@@ -647,6 +650,7 @@ where
                 recv,
                 send_id,
                 recv_id,
+                is_0rtt,
             } => (
                 RequestStream {
                     inner: RequestStreamInner::Rejoined {
@@ -655,6 +659,7 @@ where
                         recv: None,
                         send_id,
                         recv_id: None,
+                        is_0rtt,
                     },
                 },
                 RequestStream {
@@ -664,6 +669,7 @@ where
                         recv,
                         send_id: None,
                         recv_id,
+                        is_0rtt,
                     },
                 },
             ),

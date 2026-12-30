@@ -562,6 +562,7 @@ type StopSendingLog = Arc<Mutex<Vec<(u64, u64)>>>;
 struct MockStream {
     id: u64,
     data: Option<Bytes>,
+    is_0rtt: bool,
     stay_open: bool,
     gate: Option<Arc<Mutex<Gate>>>,
     send_gate: Option<Arc<Mutex<SendGate>>>,
@@ -573,11 +574,18 @@ impl MockStream {
         Self {
             id,
             data,
+            is_0rtt: false,
             stay_open: false,
             gate: None,
             send_gate: None,
             stop_sending_codes: None,
         }
+    }
+}
+
+impl quic::Is0rtt for MockStream {
+    fn is_0rtt(&self) -> bool {
+        self.is_0rtt
     }
 }
 
@@ -589,6 +597,7 @@ impl quic::BidiStream<Bytes> for MockStream {
         let send = MockStream {
             id: self.id,
             data: None,
+            is_0rtt: self.is_0rtt,
             stay_open: false,
             gate: None,
             send_gate: self.send_gate.take(),
@@ -1288,6 +1297,31 @@ fn poisoned_locks_do_not_panic_and_transition_to_error_states() {
     assert!(ready(session.incoming().accept_uni()).is_err());
     assert!(ready(session.incoming().accept_bi()).is_err());
     assert!(ready(session.open_bi()).is_err());
+}
+
+#[test]
+fn session_split_preserves_connect_stream_is_0rtt_flag() {
+    for expected_0rtt in [false, true] {
+        let mut transport = configured_transport();
+        let mut request = http_stream(0, true);
+        request.is_0rtt = expected_0rtt;
+        request.gate = Some(transport.control.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        assert_eq!(stream.is_0rtt(), expected_0rtt);
+
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+        let (_conn, rejoined) = session.split();
+        assert_eq!(rejoined.is_0rtt(), expected_0rtt);
+
+        let (_tx, rx) = rejoined.split();
+        assert_eq!(rx.is_0rtt(), expected_0rtt);
+    }
 }
 
 #[test]

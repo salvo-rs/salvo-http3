@@ -135,6 +135,7 @@ type ConnectRecvStream<C, B> =
 
 struct Control<R> {
     recv_stream: R,
+    is_0rtt: bool,
     sending: bool,
     pending_stop_stream: Option<Code>,
     draining: bool,
@@ -144,9 +145,10 @@ struct Control<R> {
 }
 
 impl<R> Control<R> {
-    fn new(recv_stream: R) -> Self {
+    fn new(recv_stream: R, is_0rtt: bool) -> Self {
         Self {
             recv_stream,
+            is_0rtt,
             sending: false,
             pending_stop_stream: None,
             draining: false,
@@ -225,7 +227,12 @@ where
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .expect("exclusive ownership of WebTransportSession implies no active capsule send");
-        let stream = RequestStream::from_split_halves(shared, send_stream, control.recv_stream);
+        let stream = RequestStream::from_split_halves(
+            shared,
+            send_stream,
+            control.recv_stream,
+            control.is_0rtt,
+        );
         (incoming.conn, stream)
     }
 
@@ -238,7 +245,10 @@ where
         _request: ConnectRequest,
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
-    ) -> Result<Self, StreamError> {
+    ) -> Result<Self, StreamError>
+    where
+        C::BidiStream: quic::Is0rtt,
+    {
         let connect_id = stream.send_id();
         if !connect_id.is_request() {
             return Err(StreamError::StreamError {
@@ -294,13 +304,14 @@ where
         )
         .await?;
 
+        let is_0rtt = stream.is_0rtt();
         let (send_stream, recv_stream) = stream.split();
         let session_id = connect_id.into();
         Ok(Self {
             session_id,
             connect_id,
             incoming: IncomingStreams::new(conn, session_id, shared.clone()),
-            control: Mutex::new(Control::new(recv_stream)),
+            control: Mutex::new(Control::new(recv_stream, is_0rtt)),
             control_send: Mutex::new(Some(send_stream)),
             close_wake: Arc::default(),
             shared,

@@ -637,10 +637,12 @@ async fn salvo_server_builder_and_session_split_preserve_connection_types() {
         let connect_stream: salvo_http3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes> =
             assert_extensions_compatible(connect_stream);
         assert_eq!(connect_stream.id(), connect_stream.send_id());
+        assert!(!connect_stream.is_0rtt());
 
         // Exercise splitting and driving the rejoined RequestStream in both directions
         // through Salvo's `H3RequestStream` and `ResponseStream` trait adapters.
         let (mut connect_tx, connect_rx) = connect_stream.split();
+        assert!(!connect_rx.is_0rtt());
         assert_salvo_response_stream(&connect_tx);
         let mut connect_rx = assert_extensions_compatible(connect_rx);
         let mut received = BytesMut::new();
