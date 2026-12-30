@@ -138,6 +138,7 @@ struct Control<R> {
     is_0rtt: bool,
     sending: bool,
     pending_stop_stream: Option<Code>,
+    closing: bool,
     draining: bool,
     close_capsule: Option<(u32, String)>,
     closed: Option<SessionClose>,
@@ -151,6 +152,7 @@ impl<R> Control<R> {
             is_0rtt,
             sending: false,
             pending_stop_stream: None,
+            closing: false,
             draining: false,
             close_capsule: None,
             closed: None,
@@ -539,16 +541,21 @@ where
             if let Some(reason) = control.closed {
                 return Poll::Ready(Err(session_ended(reason)));
             }
+            if control.closing {
+                return Poll::Ready(Err(session_ended(SessionClose::Local)));
+            }
             if control.sending {
                 return Poll::Pending;
             }
             control.sending = true;
-            let newly_draining = if !finish && !control.draining {
+            let mut should_wake = false;
+            if finish {
+                control.closing = true;
+                should_wake = true;
+            } else if !control.draining {
                 control.draining = true;
-                true
-            } else {
-                false
-            };
+                should_wake = true;
+            }
             drop(control);
 
             let send_stream = match self.control_send.lock() {
@@ -557,6 +564,9 @@ where
             };
             let Some(send_stream) = send_stream else {
                 if let Ok(mut control) = self.control.lock() {
+                    if finish && control.closed.is_none() {
+                        control.closed = Some(SessionClose::StreamError);
+                    }
                     control.sending = false;
                 }
                 self.close_wake.wake_by_ref();
@@ -565,9 +575,10 @@ where
             let guard = RestoreControlSend {
                 session: self,
                 stream: Some(send_stream),
-                finish_close: false,
+                is_close: finish,
+                completed: false,
             };
-            if newly_draining {
+            if should_wake {
                 self.close_wake.wake_by_ref();
             }
             Poll::Ready(Ok(guard))
@@ -593,8 +604,8 @@ where
             .await
         };
 
-        if result.is_ok() && finish {
-            guard.finish_close = true;
+        if result.is_ok() {
+            guard.completed = true;
         }
         drop(guard);
         result
@@ -634,11 +645,25 @@ where
             if let Poll::Ready(reason) = closed.as_mut().poll(cx) {
                 return Poll::Ready(Err(session_ended(reason)));
             }
+            match self.control.lock() {
+                Ok(control) => {
+                    if let Some(reason) = control.closed {
+                        return Poll::Ready(Err(session_ended(reason)));
+                    }
+                    if control.closing {
+                        return Poll::Ready(Err(session_ended(SessionClose::Local)));
+                    }
+                }
+                Err(_) => return Poll::Ready(Err(poisoned_stream_error())),
+            }
             let result = operation.as_mut().poll(cx);
             match self.control.lock() {
                 Ok(control) => {
                     if let Some(reason) = control.closed {
                         return Poll::Ready(Err(session_ended(reason)));
+                    }
+                    if control.closing {
+                        return Poll::Ready(Err(session_ended(SessionClose::Local)));
                     }
                 }
                 Err(_) => return Poll::Ready(Err(poisoned_stream_error())),
@@ -737,7 +762,8 @@ where
 {
     session: &'a WebTransportSession<C, B>,
     stream: Option<ConnectSendStream<C, B>>,
-    finish_close: bool,
+    is_close: bool,
+    completed: bool,
 }
 
 impl<C, B> Drop for RestoreControlSend<'_, C, B>
@@ -752,9 +778,15 @@ where
             return;
         };
 
+        let finish_close = self.is_close && self.completed;
+        let aborted_write = !self.completed;
+
         // Check for a pending stop code while `control.sending` still prevents
-        // concurrent senders from checking out `control_send`.
-        let pre_restore_stop = if self.finish_close {
+        // concurrent senders from checking out `control_send`. Any cancelled or
+        // failed capsule write must reset the CONNECT send half so a partially
+        // written DATA frame or un-FIN'd CLOSE capsule cannot be followed by
+        // trailing capsules.
+        let pre_restore_stop = if finish_close {
             None
         } else {
             let mut control = match self.session.control.lock() {
@@ -763,7 +795,7 @@ where
             };
             if let Some(code) = control.pending_stop_stream.take() {
                 Some(code)
-            } else if control.closed.is_some() {
+            } else if aborted_write || control.closed.is_some() {
                 Some(Code::H3_REQUEST_CANCELLED)
             } else {
                 None
@@ -774,7 +806,7 @@ where
         }
 
         // Restore the send half before clearing `control.sending` so a concurrent
-        // `drain_session()` or `close_session()` never observes an empty slot.
+        // caller or subsequent `split()` never observes an empty slot.
         {
             let mut send_guard = match self.session.control_send.lock() {
                 Ok(guard) => guard,
@@ -788,9 +820,16 @@ where
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let post_stop = if self.finish_close {
+            let post_stop = if finish_close {
                 control.recv_stream.stop_sending(Code::H3_NO_ERROR);
                 if control.closed.is_none() {
+                    control.closed = Some(SessionClose::Local);
+                }
+                control.pending_stop_stream = None;
+                None
+            } else if aborted_write {
+                if control.closed.is_none() {
+                    control.recv_stream.stop_sending(Code::H3_REQUEST_CANCELLED);
                     control.closed = Some(SessionClose::Local);
                 }
                 control.pending_stop_stream = None;

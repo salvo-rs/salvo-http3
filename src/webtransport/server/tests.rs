@@ -551,6 +551,7 @@ impl Gate {
 #[derive(Default)]
 struct SendGate {
     blocked: bool,
+    finish_blocked: bool,
     waiter: Option<Waker>,
     reset_code: Option<u64>,
     sent: BytesMut,
@@ -673,12 +674,17 @@ impl quic::SendStream<Bytes> for MockStream {
         Ok(())
     }
 
-    fn poll_finish(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+    fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if self.id == 12 {
             return Poll::Pending;
         }
         if let Some(send_gate) = &self.send_gate {
-            send_gate.lock().unwrap().finished = true;
+            let mut gate = send_gate.lock().unwrap();
+            if gate.finish_blocked {
+                gate.waiter = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            gate.finished = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -1889,5 +1895,124 @@ fn concurrent_drain_and_close_across_threads_never_lose_send_slot_or_close_capsu
             parser.finish().expect("complete outbound capsule stream"),
             Some((2026 + iter, "bye".to_string()))
         );
+    }
+}
+
+#[test]
+fn cancelled_close_session_after_send_data_is_terminal_and_blocks_trailing_capsules_or_opens() {
+    for block_on_finish in [true, false] {
+        let mut transport = configured_transport();
+        let recv_gate = transport.control.clone();
+        let send_gate = Arc::new(Mutex::new(SendGate::default()));
+        let stop_sending_log: StopSendingLog = Arc::default();
+        let mut request = http_stream(0, true);
+        request.gate = Some(recv_gate);
+        request.send_gate = Some(send_gate.clone());
+        request.stop_sending_codes = Some(stop_sending_log.clone());
+        transport.input.push_front(request);
+
+        let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+        let session = ready(WebTransportSession::accept(upgrade, stream, conn)).unwrap();
+
+        // Start a pending `open_uni()` waiting on QUIC stream credit before `close_session()`.
+        let open_sig = Arc::new(Signal::default());
+        let open_waker = Waker::from(open_sig.clone());
+        let mut cx_open = Context::from_waker(&open_waker);
+        let mut opening = Box::pin(session.open_uni());
+        assert!(opening.as_mut().poll(&mut cx_open).is_pending());
+
+        // Block either inside `finish()` (after `send_data()` has already transmitted the CLOSE
+        // capsule) or inside `send_data()`.
+        {
+            let mut gate = send_gate.lock().unwrap();
+            if block_on_finish {
+                gate.finish_blocked = true;
+            } else {
+                gate.blocked = true;
+            }
+        }
+
+        let close_sig = Arc::new(Signal::default());
+        let close_waker = Waker::from(close_sig);
+        let mut cx_close = Context::from_waker(&close_waker);
+        let sent_len_before_cancel = {
+            let mut close_fut = std::pin::pin!(session.close_session(4000, "closing now"));
+            assert!(close_fut.as_mut().poll(&mut cx_close).is_pending());
+
+            if block_on_finish {
+                assert!(
+                    !send_gate.lock().unwrap().sent.is_empty(),
+                    "CLOSE capsule bytes must already be written before finish() pends"
+                );
+            }
+
+            // Even before `close_fut` completes or is dropped, pending stream opens must wake
+            // and reject because the session is now closing.
+            assert!(
+                open_sig.fired(),
+                "initiating close_session must wake pending open_uni()"
+            );
+            assert!(matches!(
+                opening.as_mut().poll(&mut cx_open),
+                Poll::Ready(Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    ..
+                }))
+            ));
+            drop(opening);
+
+            let len = send_gate.lock().unwrap().sent.len();
+            // Cancel `close_fut` by dropping the scope while `finish()` / `send_data()` is pending.
+            len
+        };
+
+        // Dropping the in-flight close operation must abort the CONNECT stream and transition
+        // the session permanently to `SessionClose::Local`.
+        assert_eq!(
+            send_gate.lock().unwrap().reset_code,
+            Some(Code::H3_REQUEST_CANCELLED.value()),
+            "cancelled close_session must reset the CONNECT send stream (block_on_finish={block_on_finish})"
+        );
+        assert_eq!(
+            stop_sending_log.lock().unwrap().as_slice(),
+            &[(0, Code::H3_REQUEST_CANCELLED.value())],
+            "cancelled close_session must send STOP_SENDING on CONNECT recv stream"
+        );
+        assert_eq!(ready(session.closed()), SessionClose::Local);
+
+        // Unblock transport credit and verify subsequent `drain_session()`, `close_session()`,
+        // `open_bi()`, and `open_uni()` all fail immediately without appending any bytes.
+        {
+            let mut gate = send_gate.lock().unwrap();
+            gate.blocked = false;
+            gate.finish_blocked = false;
+        }
+        assert!(matches!(
+            ready(session.drain_session()),
+            Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ready(session.close_session(4001, "retry")),
+            Err(StreamError::StreamError {
+                code: Code::H3_REQUEST_CANCELLED,
+                ..
+            })
+        ));
+        assert_eq!(
+            send_gate.lock().unwrap().sent.len(),
+            sent_len_before_cancel,
+            "no trailing DRAIN or duplicate CLOSE bytes may be written after cancelled close_session"
+        );
+        assert!(ready(session.open_bi()).is_err());
+        assert!(ready(session.open_uni()).is_err());
+
+        // `split()` must still succeed cleanly without panicking on an empty `control_send` slot.
+        let (_conn, _stream) = session.split();
     }
 }
