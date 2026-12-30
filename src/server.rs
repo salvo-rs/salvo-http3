@@ -712,14 +712,14 @@ where
         }
     }
 
-    /// Maximum number of incomplete unidirectional streams that have already
-    /// revealed a multi-byte (non-critical) stream type or `0x54` extension type.
+    /// Maximum number of incomplete unidirectional streams whose decoded type
+    /// or non-zero upper varint prefix has already ruled out every critical
+    /// HTTP/3 stream type (`0x00`, `0x02`, `0x03`).
     ///
-    /// Critical HTTP/3 peer unidirectional streams (`0x00` Control, `0x02` QPACK
-    /// Encoder, `0x03` QPACK Decoder) all use 1-byte varints (`< 0x40`) and
-    /// resolve immediately on their first byte, so keeping `CRITICAL_UNI_HEADROOM`
-    /// exclusively for 0-byte unclassified streams prevents stalled extension
-    /// headers from ever consuming critical-stream headroom.
+    /// Keeping `CRITICAL_UNI_HEADROOM` reserved for 0-byte unclassified streams
+    /// and all-zero-prefix multi-byte varints (which RFC 9000 §16 still permits
+    /// to decode to `0x00`, `0x02`, or `0x03`) prevents stalled extension
+    /// headers from starving or prematurely rejecting fragmented critical streams.
     fn non_critical_pending_limit(&self) -> usize {
         self.max_buffered_extension_streams
             .clamp(1, MAX_EXTRA_PENDING_UNI)
@@ -923,6 +923,13 @@ enum ResolvedUni<S, B> {
     ForwardToH3(PrefixedRecvStream<S, B>),
 }
 
+#[inline]
+const fn is_critical_uni_stream_type(ty: u64) -> bool {
+    // RFC 9114 §6.2.1 (Control = 0x00) and RFC 9204 §4.2 (QPACK Encoder = 0x02,
+    // QPACK Decoder = 0x03). Rejecting any of these is fatal (`H3_CLOSED_CRITICAL_STREAM`).
+    matches!(ty, 0x00 | 0x02 | 0x03)
+}
+
 enum PendingUniEnd {
     Closed,
     ConnectionError(ConnectionErrorIncoming),
@@ -951,11 +958,25 @@ impl<S: quic::RecvStream, B> PendingUni<S, B> {
         }
     }
 
-    /// Once at least 1 byte has been read and the stream is still pending, its
-    /// stream type is guaranteed to be a multi-byte varint (`>= 64`) or `0x54`,
-    /// so it cannot be an HTTP/3 critical stream (`0x00`, `0x02`, `0x03`).
+    /// Returns `true` only once the prefix read so far rules out every critical
+    /// HTTP/3 unidirectional stream type (`0x00`, `0x02`, `0x03`), including
+    /// non-minimal 2-, 4-, or 8-byte RFC 9000 §16 varint encodings whose upper
+    /// value bits are all zero (e.g. `0x40 0x00` or `0x80 0x00 0x00 0x00`).
     fn is_known_non_critical(&self) -> bool {
-        self.stream_type.is_some() || self.raw_type_len > 0
+        if let Some(ty) = self.stream_type {
+            return !is_critical_uni_stream_type(ty);
+        }
+        if self.raw_type_len == 0 {
+            return false;
+        }
+        // While the varint is still incomplete (`1 <= raw_type_len < encoded_size`),
+        // every byte read so far sits above the least-significant byte (weight >= 256).
+        // Any non-zero value bit guarantees a decoded stream type >= 256 (> 0x03);
+        // all-zero value bits could still complete to 0x00, 0x02, or 0x03.
+        (self.raw_type[0] & 0x3f) != 0
+            || self.raw_type[1..self.raw_type_len]
+                .iter()
+                .any(|&byte| byte != 0)
     }
 
     fn reject_excess(&mut self) {

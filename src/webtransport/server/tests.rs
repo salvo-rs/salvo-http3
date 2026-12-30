@@ -564,6 +564,7 @@ struct MockStream {
     data: Option<Bytes>,
     is_0rtt: bool,
     stay_open: bool,
+    gate_after_initial: bool,
     gate: Option<Arc<Mutex<Gate>>>,
     send_gate: Option<Arc<Mutex<SendGate>>>,
     stop_sending_codes: Option<StopSendingLog>,
@@ -576,6 +577,7 @@ impl MockStream {
             data,
             is_0rtt: false,
             stay_open: false,
+            gate_after_initial: false,
             gate: None,
             send_gate: None,
             stop_sending_codes: None,
@@ -599,6 +601,7 @@ impl quic::BidiStream<Bytes> for MockStream {
             data: None,
             is_0rtt: self.is_0rtt,
             stay_open: false,
+            gate_after_initial: false,
             gate: None,
             send_gate: self.send_gate.take(),
             stop_sending_codes: None,
@@ -615,7 +618,7 @@ impl quic::RecvStream for MockStream {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
         if let Some(gate) = &self.gate
-            && (self.id != 0 || self.data.is_none())
+            && ((!self.gate_after_initial && self.id != 0) || self.data.is_none())
         {
             let mut gate = gate.lock().unwrap();
             if !gate.open {
@@ -1616,6 +1619,164 @@ fn stalled_uni_headers_preserve_critical_headroom_and_expire_zero_byte_slots() {
         6,
         "all 6 stalled 0-byte uni streams must receive STOP_SENDING upon header timeout"
     );
+
+    // 3) Non-minimal fragmented QUIC varint encodings of critical HTTP/3 stream types (2-byte `0x40
+    //    0x00` Control, 4-byte `0x80 0x00 0x00 0x02` QPACK Encoder, and 8-byte `0xc0 0x00 ... 0x03`
+    //    QPACK Decoder) must retain critical-stream headroom even when
+    //    `non_critical_pending_limit()` is already saturated by incomplete `0x54` WebTransport
+    //    headers, whereas a non-zero multi-byte prefix (`0x41`, `0x80 0x01`) is immediately
+    //    rejected as non-critical.
+    for (ctrl_prefix, ctrl_rest) in [
+        (&b"\x40"[..], &b"\x00"[..]),
+        (&b"\x80\x00"[..], &b"\x00\x00"[..]),
+        (&b"\xc0\x00\x00\x00"[..], &b"\x00\x00\x00\x00"[..]),
+    ] {
+        let stopped_frag = Arc::new(Mutex::new(Vec::new()));
+        let mut frag_queue = VecDeque::new();
+
+        // Fill `non_critical_pending_limit()` (2) with stalled `0x40 0x54` WebTransport streams.
+        for i in 0..2 {
+            let mut incomplete_wt =
+                MockStream::new(6 + i * 4, Some(Bytes::from_static(b"\x40\x54")));
+            incomplete_wt.stay_open = true;
+            incomplete_wt.stop_sending_codes = Some(stopped_frag.clone());
+            frag_queue.push_back(incomplete_wt);
+        }
+
+        // Non-zero multi-byte prefixes (`0x41`, `0x80 0x01`) cannot decode to <= 0x03 and must
+        // be rejected immediately without consuming critical headroom.
+        for (id, non_crit_prefix) in [(14, &b"\x41"[..]), (18, &b"\x80\x01"[..])] {
+            let mut non_crit = MockStream::new(id, Some(Bytes::copy_from_slice(non_crit_prefix)));
+            non_crit.stay_open = true;
+            non_crit.stop_sending_codes = Some(stopped_frag.clone());
+            frag_queue.push_back(non_crit);
+        }
+
+        // Fragmented Control stream (`0x00` encoded in 2, 4, or 8 bytes) + fragmented QPACK
+        // Encoder (`0x40 0x02`) and QPACK Decoder (`0x80 0x00 0x00 0x03`) streams.
+        let mut raw_settings = settings_stream(true, true).data.unwrap();
+        assert_eq!(raw_settings.split_to(1).as_ref(), b"\x00");
+        let mut ctrl_tail = BytesMut::from(ctrl_rest);
+        ctrl_tail.extend_from_slice(&raw_settings);
+
+        let ctrl_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(ctrl_tail.freeze()),
+            waiter: None,
+        }));
+        let mut frag_ctrl = MockStream::new(2, Some(Bytes::copy_from_slice(ctrl_prefix)));
+        frag_ctrl.gate_after_initial = true;
+        frag_ctrl.gate = Some(ctrl_gate.clone());
+        frag_ctrl.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_ctrl);
+
+        let qpack_enc_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x02")),
+            waiter: None,
+        }));
+        let mut frag_qpack_enc = MockStream::new(22, Some(Bytes::from_static(b"\x40")));
+        frag_qpack_enc.stay_open = true;
+        frag_qpack_enc.gate_after_initial = true;
+        frag_qpack_enc.gate = Some(qpack_enc_gate.clone());
+        frag_qpack_enc.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_qpack_enc);
+
+        let qpack_dec_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x00\x03")),
+            waiter: None,
+        }));
+        let mut frag_qpack_dec = MockStream::new(26, Some(Bytes::from_static(b"\x80\x00")));
+        frag_qpack_dec.stay_open = true;
+        frag_qpack_dec.gate_after_initial = true;
+        frag_qpack_dec.gate = Some(qpack_dec_gate.clone());
+        frag_qpack_dec.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(frag_qpack_dec);
+
+        // Also feed an ambiguous `0x40` prefix (stream 30) that later completes its stream-type
+        // varint to `0x54` (WebTransport, still missing session_id): while only `0x40` is read,
+        // it must not be rejected, and once `0x54` arrives it must be immediately rejected as
+        // excess non-critical (`H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED`).
+        let disguised_wt_gate = Arc::new(Mutex::new(Gate {
+            open: false,
+            reset: false,
+            extra_data: Some(Bytes::from_static(b"\x54")),
+            waiter: None,
+        }));
+        let mut disguised_wt = MockStream::new(30, Some(Bytes::from_static(b"\x40")));
+        disguised_wt.stay_open = true;
+        disguised_wt.gate_after_initial = true;
+        disguised_wt.gate = Some(disguised_wt_gate.clone());
+        disguised_wt.stop_sending_codes = Some(stopped_frag.clone());
+        frag_queue.push_back(disguised_wt);
+
+        let connect_gate = Arc::new(Mutex::new(Gate::default()));
+        let mut connect = http_stream(0, true);
+        connect.gate = Some(connect_gate);
+        let transport = QueuedUniConn {
+            uni_queue: Arc::new(Mutex::new(frag_queue)),
+            uni_waiter: Arc::default(),
+            bidi: VecDeque::from([connect]),
+        };
+
+        let mut builder = server_builder(2);
+        builder.send_grease(false);
+        let mut conn = ready(builder.build(transport)).unwrap();
+        let resolver = ready(conn.accept()).unwrap().unwrap();
+        let (req, stream) = ready(resolver.resolve_request()).unwrap();
+        let upgrade = ConnectRequest::from_request(&req).unwrap();
+
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut accept_fut = std::pin::pin!(WebTransportSession::accept(upgrade, stream, conn));
+        assert!(
+            accept_fut.as_mut().poll(&mut cx).is_pending(),
+            "accept should wait while fragmented control stream header is still incomplete"
+        );
+
+        let rejected_ids: Vec<u64> = stopped_frag
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(
+            rejected_ids,
+            vec![14, 18],
+            "only non-zero multi-byte prefixes (14, 18) may be rejected; critical candidates (2, 22, 26) must remain in critical headroom"
+        );
+
+        // Deliver the remaining bytes of the Control, QPACK, and disguised-WebTransport headers.
+        disguised_wt_gate.lock().unwrap().release();
+        ctrl_gate.lock().unwrap().release();
+        qpack_enc_gate.lock().unwrap().release();
+        qpack_dec_gate.lock().unwrap().release();
+
+        let Poll::Ready(Ok(session)) = accept_fut.as_mut().poll(&mut cx) else {
+            panic!(
+                "fragmented non-minimal Control stream prefix {ctrl_prefix:?} must complete handshake once remaining bytes arrive"
+            );
+        };
+        // Drive one more uni poll so QPACK (22, 26) forward cleanly to h3 and stream 30 is swept.
+        assert!(
+            std::pin::pin!(session.incoming().accept_uni())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert_eq!(
+            stopped_frag.lock().unwrap().as_slice(),
+            &[
+                (14, Code::H3_STREAM_CREATION_ERROR.value()),
+                (18, Code::H3_STREAM_CREATION_ERROR.value()),
+                (30, Code::H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED.value()),
+            ],
+            "disguised 0x40->0x54 stream (30) must be evicted once revealed, while critical streams (2, 22, 26) must never receive STOP_SENDING"
+        );
+    }
 }
 
 fn block_on_thread<T>(future: impl Future<Output = T>) -> T {
