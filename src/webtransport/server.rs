@@ -240,13 +240,70 @@ where
 
     /// Accepts a *CONNECT* request for establishing a WebTransport session.
     ///
-    /// Validate the incoming request with [ConnectRequest::new] before calling.
-    /// If CONNECT arrives before the client's SETTINGS, this drives the control
-    /// stream until SETTINGS arrive. Apply a handshake deadline at the caller.
+    /// Validate the incoming request with [`ConnectRequest::from_request`] or
+    /// [`ConnectRequest::new`] before calling. If `CONNECT` arrives before the
+    /// client's `SETTINGS`, this drives the control stream until `SETTINGS`
+    /// arrive without an establishment deadline.
+    ///
+    /// Prefer [`Self::accept_with_timeout`] or [`Self::accept_until`] to bound
+    /// the establishment handshake so a peer that withholds `SETTINGS` is
+    /// closed with [`Code::H3_SETTINGS_ERROR`] instead of stalling the task.
     pub async fn accept(
+        request: ConnectRequest,
+        stream: RequestStream<C::BidiStream, B>,
+        conn: Connection<C, B>,
+    ) -> Result<Self, StreamError>
+    where
+        C::BidiStream: quic::Is0rtt,
+    {
+        Self::accept_with_timeout(request, stream, conn, None).await
+    }
+
+    /// Accepts a *CONNECT* request for establishing a WebTransport session,
+    /// enforcing an optional establishment `timeout`.
+    ///
+    /// The `timeout` bounds the entire session-establishment handshake:
+    /// waiting for the peer's HTTP/3 `SETTINGS` frame on the control stream
+    /// and sending the `200 OK` acceptance response headers on the `CONNECT`
+    /// stream.
+    ///
+    /// - If `timeout` is `None`, waits without a deadline (equivalent to [`Self::accept`]).
+    /// - If `timeout` elapses before peer `SETTINGS` arrive, closes the HTTP/3 connection with
+    ///   [`Code::H3_SETTINGS_ERROR`] and returns [`StreamError::ConnectionError`].
+    /// - If `timeout` elapses while sending the `200 OK` acceptance response after valid `SETTINGS`
+    ///   have arrived, aborts the `CONNECT` stream with [`Code::H3_REQUEST_CANCELLED`].
+    ///
+    /// Once establishment completes and `Ok(session)` is returned, the timer
+    /// is dropped and does not affect subsequent WebTransport streams,
+    /// capsules, or datagrams.
+    pub async fn accept_with_timeout(
+        request: ConnectRequest,
+        stream: RequestStream<C::BidiStream, B>,
+        conn: Connection<C, B>,
+        timeout: Option<Duration>,
+    ) -> Result<Self, StreamError>
+    where
+        C::BidiStream: quic::Is0rtt,
+    {
+        Self::accept_until(request, stream, conn, OptionalDelay::new(timeout)).await
+    }
+
+    /// Accepts a *CONNECT* request for establishing a WebTransport session,
+    /// aborting establishment if `deadline` resolves before handshake
+    /// completion.
+    ///
+    /// This runtime-agnostic variant accepts any timer or cancellation future
+    /// (for example, `tokio::time::sleep` or `tokio::time::sleep_until`).
+    ///
+    /// - If `deadline` resolves while waiting for peer `SETTINGS`, closes the HTTP/3 connection
+    ///   with [`Code::H3_SETTINGS_ERROR`] and returns [`StreamError::ConnectionError`].
+    /// - If `deadline` resolves while sending the `200 OK` acceptance response after valid
+    ///   `SETTINGS` have arrived, aborts the `CONNECT` stream with [`Code::H3_REQUEST_CANCELLED`].
+    pub async fn accept_until(
         _request: ConnectRequest,
         mut stream: RequestStream<C::BidiStream, B>,
         mut conn: Connection<C, B>,
+        deadline: impl Future<Output = ()>,
     ) -> Result<Self, StreamError>
     where
         C::BidiStream: quic::Is0rtt,
@@ -258,6 +315,7 @@ where
                 reason: "expected a client-initiated bidirectional stream".into(),
             });
         }
+        let mut deadline = std::pin::pin!(deadline);
         let shared = conn.inner.shared.clone();
         // h3 returns owned defaults until it receives SETTINGS. The first
         // control frame must be SETTINGS. Even a pending poll can install
@@ -270,10 +328,19 @@ where
                 .inner
                 .poll_control(cx)
                 .map_err(StreamError::ConnectionError)?;
-            match shared.settings() {
-                Cow::Borrowed(settings) => Poll::Ready(Ok(*settings)),
-                Cow::Owned(_) => Poll::Pending,
+            if let Cow::Borrowed(settings) = shared.settings() {
+                return Poll::Ready(Ok(*settings));
             }
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(StreamError::ConnectionError(
+                    conn.inner
+                        .handle_connection_error(InternalConnectionError::new(
+                            Code::H3_SETTINGS_ERROR,
+                            "timed out waiting for client SETTINGS".to_string(),
+                        )),
+                )));
+            }
+            Poll::Pending
         })
         .await?;
 
@@ -298,13 +365,37 @@ where
         }
 
         let local = conn.inner.config.settings;
-        send_acceptance(
-            local.enable_webtransport(),
-            local.enable_datagram(),
-            local.enable_extended_connect(),
-            async |response| stream.send_response(response).await,
-        )
-        .await?;
+        let acceptance = {
+            let mut accept_fut = std::pin::pin!(send_acceptance(
+                local.enable_webtransport(),
+                local.enable_datagram(),
+                local.enable_extended_connect(),
+                async |response| stream.send_response(response).await,
+            ));
+            poll_fn(|cx| match accept_fut.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => {
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await
+        };
+        match acceptance {
+            Some(Ok(())) => {}
+            Some(Err(err)) => return Err(err),
+            None => {
+                stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+                return Err(StreamError::StreamError {
+                    code: Code::H3_REQUEST_CANCELLED,
+                    reason: "timed out sending WebTransport acceptance response".into(),
+                });
+            }
+        }
 
         let is_0rtt = stream.is_0rtt();
         let (send_stream, recv_stream) = stream.split();
@@ -863,6 +954,34 @@ where
     C::BidiStream: quic::BidiStream<B>,
     B: Buf,
 {
+}
+
+enum OptionalDelay {
+    Pending,
+    Elapsed,
+    Timer(futures_timer::Delay),
+}
+
+impl OptionalDelay {
+    fn new(timeout: Option<Duration>) -> Self {
+        match timeout {
+            None => Self::Pending,
+            Some(duration) if duration.is_zero() => Self::Elapsed,
+            Some(duration) => Self::Timer(futures_timer::Delay::new(duration)),
+        }
+    }
+}
+
+impl Future for OptionalDelay {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.get_mut() {
+            Self::Pending => Poll::Pending,
+            Self::Elapsed => Poll::Ready(()),
+            Self::Timer(delay) => Pin::new(delay).poll(cx),
+        }
+    }
 }
 
 fn session_ended(reason: SessionClose) -> StreamError {
