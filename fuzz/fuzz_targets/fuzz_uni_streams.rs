@@ -582,11 +582,13 @@ mod tests {
         }
 
         // Raw adversarial HTTP/3 uni streams: duplicate control stream (`0x00`), truncated varints,
-        // push streams (`0x01`), 8-byte max varints (`0xff...`).
+        // push streams (`0x01`), 8-byte max varints (`0xff...`), and early-rejected connects that
+        // leave unaccepted streams queued on teardown.
         seeds.push(vec![0x10, 0x02, 0x00, 0x00, 0x03, 0x40, 0x54, 0x00]);
         seeds.push(vec![
             0x11, 0x02, 0x01, 0x00, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ]);
+        seeds.push(vec![0x01, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40]);
 
         let mut rng = XorShift64::new(0x0054_9000_2026_0002);
         for len in (3..=384).step_by(5) {
@@ -596,5 +598,29 @@ mod tests {
         for seed in &seeds {
             fuzz_uni_streams(seed);
         }
+    }
+
+    #[test]
+    fn unaccepted_queued_streams_do_not_leak_transport_state() {
+        let observer = {
+            let (conn, handle) = MockHandle::pair();
+            let observer = handle.state_observer();
+            handle.push_uni(
+                2,
+                VecDeque::from([StreamEvent::Data(Bytes::from_static(b"unaccepted-uni"))]),
+            );
+            handle.push_bidi(
+                0,
+                VecDeque::from([StreamEvent::Data(Bytes::from_static(b"unaccepted-bidi"))]),
+            );
+            assert!(observer.is_alive());
+            drop(conn);
+            drop(handle);
+            observer
+        };
+        assert!(
+            !observer.is_alive(),
+            "queued unaccepted MockStreams must not retain TransportState in an Arc cycle"
+        );
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -213,7 +213,7 @@ impl MockHandle {
 
     /// Enqueues an incoming client-initiated unidirectional stream (`id % 4 == 2`).
     pub fn push_uni(&self, id: u64, events: VecDeque<StreamEvent>) {
-        let stream = MockStream::new_uni(id, events, self.state.clone());
+        let stream = MockStream::new_uni(id, events, Arc::downgrade(&self.state));
         let mut guard = self.state.lock().expect("mock transport lock");
         guard.incoming_uni.push_back(stream);
         if let Some(waker) = guard.uni_waiter.take() {
@@ -224,7 +224,7 @@ impl MockHandle {
 
     /// Enqueues an incoming client-initiated bidirectional stream (`id % 4 == 0`).
     pub fn push_bidi(&self, id: u64, events: VecDeque<StreamEvent>) {
-        let stream = MockStream::new_bidi(id, events, self.state.clone());
+        let stream = MockStream::new_bidi(id, events, Arc::downgrade(&self.state));
         let mut guard = self.state.lock().expect("mock transport lock");
         guard.incoming_bidi.push_back(stream);
         if let Some(waker) = guard.bidi_waiter.take() {
@@ -313,6 +313,21 @@ impl MockHandle {
             .expect("mock transport lock")
             .conn_closed
             .clone()
+    }
+
+    /// Returns a non-owning observer for verifying that [`TransportState`] is freed on drop.
+    pub fn state_observer(&self) -> TransportStateObserver {
+        TransportStateObserver(Arc::downgrade(&self.state))
+    }
+}
+
+/// Non-owning observer for testing [`MockConnection`] / [`MockHandle`] state reclamation.
+pub struct TransportStateObserver(Weak<Mutex<TransportState>>);
+
+impl TransportStateObserver {
+    /// Returns `true` while at least one strong owner of the transport state remains alive.
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -418,7 +433,7 @@ impl OpenStreams<Bytes> for MockOpener {
         Poll::Ready(Ok(MockStream::new_bidi(
             id,
             VecDeque::from([StreamEvent::Fin]),
-            self.state.clone(),
+            Arc::downgrade(&self.state),
         )))
     }
 
@@ -433,7 +448,7 @@ impl OpenStreams<Bytes> for MockOpener {
         Poll::Ready(Ok(MockStream::new_uni(
             id,
             VecDeque::new(),
-            self.state.clone(),
+            Arc::downgrade(&self.state),
         )))
     }
 
@@ -522,11 +537,11 @@ pub struct MockStream {
     is_0rtt: bool,
     events: Arc<Mutex<VecDeque<StreamEvent>>>,
     waiter: Arc<Mutex<Option<Waker>>>,
-    state: Arc<Mutex<TransportState>>,
+    state: Weak<Mutex<TransportState>>,
 }
 
 impl MockStream {
-    fn new_uni(id: u64, events: VecDeque<StreamEvent>, state: Arc<Mutex<TransportState>>) -> Self {
+    fn new_uni(id: u64, events: VecDeque<StreamEvent>, state: Weak<Mutex<TransportState>>) -> Self {
         Self {
             id,
             is_uni: true,
@@ -537,7 +552,11 @@ impl MockStream {
         }
     }
 
-    fn new_bidi(id: u64, events: VecDeque<StreamEvent>, state: Arc<Mutex<TransportState>>) -> Self {
+    fn new_bidi(
+        id: u64,
+        events: VecDeque<StreamEvent>,
+        state: Weak<Mutex<TransportState>>,
+    ) -> Self {
         Self {
             id,
             is_uni: false,
@@ -612,11 +631,13 @@ impl quic::RecvStream for MockStream {
     }
 
     fn stop_sending(&mut self, error_code: u64) {
-        let mut guard = self.state.lock().expect("mock transport lock");
-        if self.is_uni {
-            guard.uni_stop_sending.push((self.id, error_code));
-        } else {
-            guard.bidi_stop_sending.push((self.id, error_code));
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = state.lock().expect("mock transport lock");
+            if self.is_uni {
+                guard.uni_stop_sending.push((self.id, error_code));
+            } else {
+                guard.bidi_stop_sending.push((self.id, error_code));
+            }
         }
     }
 
@@ -633,25 +654,31 @@ impl quic::SendStream<Bytes> for MockStream {
     fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
         let mut buf = data.into();
         let bytes = buf.copy_to_bytes(buf.remaining());
-        let mut guard = self.state.lock().expect("mock transport lock");
-        guard
-            .sent_streams
-            .entry(self.id)
-            .or_default()
-            .bytes
-            .extend_from_slice(&bytes);
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = state.lock().expect("mock transport lock");
+            guard
+                .sent_streams
+                .entry(self.id)
+                .or_default()
+                .bytes
+                .extend_from_slice(&bytes);
+        }
         Ok(())
     }
 
     fn poll_finish(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        let mut guard = self.state.lock().expect("mock transport lock");
-        guard.sent_streams.entry(self.id).or_default().finished = true;
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = state.lock().expect("mock transport lock");
+            guard.sent_streams.entry(self.id).or_default().finished = true;
+        }
         Poll::Ready(Ok(()))
     }
 
     fn reset(&mut self, reset_code: u64) {
-        let mut guard = self.state.lock().expect("mock transport lock");
-        guard.sent_streams.entry(self.id).or_default().reset_code = Some(reset_code);
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = state.lock().expect("mock transport lock");
+            guard.sent_streams.entry(self.id).or_default().reset_code = Some(reset_code);
+        }
     }
 
     fn send_id(&self) -> StreamId {
@@ -667,13 +694,15 @@ impl SendStreamUnframed<Bytes> for MockStream {
     ) -> Poll<Result<usize, StreamErrorIncoming>> {
         let n = data.remaining();
         let bytes = data.copy_to_bytes(n);
-        let mut guard = self.state.lock().expect("mock transport lock");
-        guard
-            .sent_streams
-            .entry(self.id)
-            .or_default()
-            .bytes
-            .extend_from_slice(&bytes);
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = state.lock().expect("mock transport lock");
+            guard
+                .sent_streams
+                .entry(self.id)
+                .or_default()
+                .bytes
+                .extend_from_slice(&bytes);
+        }
         Poll::Ready(Ok(n))
     }
 }
