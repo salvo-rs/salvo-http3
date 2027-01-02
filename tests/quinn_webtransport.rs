@@ -1157,3 +1157,102 @@ async fn ordinary_http3_requests_succeed_without_peer_settings_over_quinn() {
     .await
     .expect("ordinary HTTP/3 without SETTINGS test over quinn hung");
 }
+
+#[tokio::test]
+async fn default_server_builder_bounds_qpack_decoded_field_section_size() {
+    timeout(Duration::from_secs(10), async {
+        // Construct a QPACK-compressed header block whose wire representation stays well
+        // under h3's 1 MiB encoded frame cap while expanding past the 256 KiB decoded bound.
+        let mut oversized_map = http::HeaderMap::new();
+        let repeated_val = http::HeaderValue::from_static("gzip, deflate, br");
+        for _ in 0..5_000 {
+            oversized_map.append("accept-encoding", repeated_val.clone());
+        }
+        let headers = Header::request(
+            Method::GET,
+            "https://localhost/oversized".parse().unwrap(),
+            oversized_map,
+            http::Extensions::new(),
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        assert!(
+            block.len() < 128 * 1024,
+            "encoded QPACK block should be compact: {} bytes",
+            block.len()
+        );
+        let mut wire = Vec::new();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+
+        // 1. Default `server::builder()` rejects decoded sections > 256 KiB.
+        {
+            let (server, client) = endpoints();
+            let connecting = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (connected, accepted) =
+                tokio::join!(connecting, async { server.accept().await.unwrap().await });
+            let peer = connected.unwrap();
+            let mut conn = salvo_http3::server::builder()
+                .send_grease(false)
+                .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+                .await
+                .unwrap();
+
+            let (mut req_tx, _resp_rx) = peer.open_bi().await.unwrap();
+            req_tx.write_all(&wire).await.unwrap();
+            req_tx.finish().unwrap();
+
+            let resolver = conn.accept().await.unwrap().unwrap();
+            let Err(err) = resolver.resolve_request().await else {
+                panic!("oversized decoded QPACK field section must be rejected");
+            };
+            assert!(
+                matches!(err, StreamError::HeaderTooBig { .. }),
+                "expected HeaderTooBig on default 256 KiB limit, got {err:?}"
+            );
+        }
+
+        // 2. Explicit `.max_field_section_size(...)` override allows larger header sections.
+        {
+            let (server, client) = endpoints();
+            let connecting = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (connected, accepted) =
+                tokio::join!(connecting, async { server.accept().await.unwrap().await });
+            let peer = connected.unwrap();
+            let mut conn = salvo_http3::server::builder()
+                .max_field_section_size(512 * 1024)
+                .send_grease(false)
+                .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+                .await
+                .unwrap();
+
+            let (mut req_tx, _resp_rx) = peer.open_bi().await.unwrap();
+            req_tx.write_all(&wire).await.unwrap();
+            req_tx.finish().unwrap();
+
+            let resolver = conn.accept().await.unwrap().unwrap();
+            let (req, mut stream) = resolver.resolve_request().await.unwrap();
+            assert_eq!(req.uri().path(), "/oversized");
+            assert_eq!(
+                req.headers().get_all("accept-encoding").iter().count(),
+                5_000
+            );
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+        }
+    })
+    .await
+    .expect("default max_field_section_size test over quinn hung");
+}
