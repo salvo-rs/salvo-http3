@@ -500,7 +500,7 @@ fn check_raw_server_builder_uni_streams(data: &[u8]) {
         ]),
     );
 
-    let _ = drive_until_stalled(
+    let outcome = drive_until_stalled(
         async {
             let mut builder = salvo_http3::server::builder();
             builder
@@ -509,16 +509,19 @@ fn check_raw_server_builder_uni_streams(data: &[u8]) {
                 .enable_extended_connect(enable_wt)
                 .enable_datagram(enable_wt)
                 .max_buffered_extension_streams(max_buffered);
-            let mut conn = builder.build(transport).await.ok()?;
-            while let Ok(Some(resolver)) = conn.accept().await {
+            let mut conn = builder.build(transport).await.expect("server build");
+            while let Some(resolver) = conn.accept().await? {
                 let _ = resolver.resolve_request().await;
             }
-            Some(())
+            Ok::<_, h3::error::ConnectionError>(())
         },
         256,
     );
 
-    if !enable_wt {
+    // A malformed critical stream can terminate the connection before the
+    // fragmented probe is classified. Only require STOP_SENDING if acceptance
+    // did not end with a connection error.
+    if !enable_wt && !matches!(outcome, Some(Err(_))) {
         let stops = handle.uni_stop_sending();
         for id in pushed_wt_when_disabled {
             assert!(
@@ -547,6 +550,10 @@ mod tests {
     #[test]
     fn replay_seed_corpus() {
         let mut seeds: Vec<Vec<u8>> = vec![vec![0x00], vec![0x10], vec![0x11, 0x00]];
+
+        // A truncated control frame closes the connection while the 8-byte
+        // WebTransport stream type is still being read.
+        seeds.push(vec![0x7a, 2, 0, 0]);
 
         // Curated seeds covering every session ID width (0, 4, 60, 64, 68, 16380, 16384, 2^30),
         // every control stream varint width (1/2/4/8-byte `0x00`), pre-control stalled streams,
