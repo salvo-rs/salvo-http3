@@ -33,6 +33,7 @@ const WEBTRANSPORT_UNI_STREAM_TYPE: u64 = 0x54;
 const MAX_EXTRA_PENDING_UNI: usize = 64;
 const CRITICAL_UNI_HEADROOM: usize = 4;
 const DEFAULT_UNI_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 256 * 1024;
 
 /// Create a builder of HTTP/3 server connections.
 pub fn builder() -> Builder {
@@ -49,8 +50,10 @@ pub struct Builder {
 
 impl Builder {
     fn new() -> Self {
+        let mut inner = h3::server::builder();
+        inner.max_field_section_size(DEFAULT_MAX_FIELD_SECTION_SIZE);
         Self {
-            inner: h3::server::builder(),
+            inner,
             enable_webtransport: false,
             max_buffered_extension_streams: usize::MAX,
             uni_header_timeout: DEFAULT_UNI_HEADER_TIMEOUT,
@@ -73,7 +76,9 @@ impl Builder {
         self
     }
 
-    /// Set the maximum header size this server is willing to accept.
+    /// Set the maximum decoded header field section size this server is willing to accept.
+    ///
+    /// Defaults to 256 KiB (`262_144` bytes).
     pub fn max_field_section_size(&mut self, value: u64) -> &mut Self {
         self.inner.max_field_section_size(value);
         self
