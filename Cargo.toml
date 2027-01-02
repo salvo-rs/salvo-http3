@@ -10,6 +10,7 @@ description = "HTTP/3 and WebTransport server support for Salvo"
 keywords = ["http3", "quic", "webtransport"]
 categories = ["network-programming", "web-programming"]
 license = "Apache-2.0"
+exclude = ["fuzz", ".github"]
 
 [package.metadata.docs.rs]
 all-features = true
