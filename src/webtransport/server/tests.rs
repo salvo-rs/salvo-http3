@@ -367,6 +367,8 @@ impl Incoming {
 
 type OpenWaiters = Arc<Mutex<Vec<Option<Waker>>>>;
 
+type ClosedLog = Arc<Mutex<Vec<(Code, Bytes)>>>;
+
 #[derive(Default)]
 struct MockConnection {
     control: Arc<Mutex<Gate>>,
@@ -375,6 +377,7 @@ struct MockConnection {
     close_code: Option<Code>,
     incoming: Arc<Mutex<Incoming>>,
     opening: OpenWaiters,
+    closed_with: ClosedLog,
 }
 
 impl quic::Connection<Bytes> for MockConnection {
@@ -413,6 +416,7 @@ impl quic::Connection<Bytes> for MockConnection {
         MockOpener {
             waiters: self.opening.clone(),
             slot: None,
+            closed_with: self.closed_with.clone(),
         }
     }
 }
@@ -437,13 +441,19 @@ impl OpenStreams<Bytes> for MockConnection {
         Poll::Ready(Ok(MockStream::new(id, None)))
     }
 
-    fn close(&mut self, _: Code, _: &[u8]) {}
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        self.closed_with
+            .lock()
+            .unwrap()
+            .push((code, Bytes::copy_from_slice(reason)));
+    }
 }
 
 // The underlying transport is shared. Each opener has one pending operation.
 struct MockOpener {
     waiters: OpenWaiters,
     slot: Option<usize>,
+    closed_with: ClosedLog,
 }
 
 impl MockOpener {
@@ -483,7 +493,12 @@ impl OpenStreams<Bytes> for MockOpener {
         self.poll_open(cx, 15)
     }
 
-    fn close(&mut self, _: Code, _: &[u8]) {}
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        self.closed_with
+            .lock()
+            .unwrap()
+            .push((code, Bytes::copy_from_slice(reason)));
+    }
 }
 
 impl quic_traits::DatagramConnectionExt<Bytes> for MockConnection {
@@ -1488,6 +1503,7 @@ fn stalled_uni_headers_preserve_critical_headroom_and_expire_zero_byte_slots() {
             MockOpener {
                 waiters: Arc::default(),
                 slot: None,
+                closed_with: Arc::default(),
             }
         }
     }
@@ -2015,4 +2031,377 @@ fn cancelled_close_session_after_send_data_is_terminal_and_blocks_trailing_capsu
         // `split()` must still succeed cleanly without panicking on an empty `control_send` slot.
         let (_conn, _stream) = session.split();
     }
+}
+
+async fn handshake_with_timeout(
+    mut transport: MockConnection,
+    timeout: Option<Duration>,
+) -> Result<WebTransportSession<MockConnection, Bytes>, StreamError> {
+    let mut request = http_stream(0, true);
+    request.gate = Some(transport.control.clone());
+    transport.input.push_front(request);
+    let mut conn = server_builder(16)
+        .send_grease(false)
+        .build(transport)
+        .await
+        .unwrap();
+    let resolver = conn.accept().await.unwrap().unwrap();
+    let (req, stream) = resolver.resolve_request().await?;
+    let upgrade = ConnectRequest::from_request(&req)?;
+    WebTransportSession::accept_with_timeout(upgrade, stream, conn, timeout).await
+}
+
+async fn handshake_until(
+    mut transport: MockConnection,
+    deadline: impl Future<Output = ()>,
+) -> Result<WebTransportSession<MockConnection, Bytes>, StreamError> {
+    let mut request = http_stream(0, true);
+    request.gate = Some(transport.control.clone());
+    transport.input.push_front(request);
+    let mut conn = server_builder(16)
+        .send_grease(false)
+        .build(transport)
+        .await
+        .unwrap();
+    let resolver = conn.accept().await.unwrap().unwrap();
+    let (req, stream) = resolver.resolve_request().await?;
+    let upgrade = ConnectRequest::from_request(&req)?;
+    WebTransportSession::accept_until(upgrade, stream, conn, deadline).await
+}
+
+#[test]
+fn accept_until_and_accept_with_timeout_fail_with_h3_settings_error_when_settings_missing() {
+    // 1. Deterministic manual deadline via `accept_until`.
+    {
+        let transport = MockConnection::default();
+        let closed_with = transport.closed_with.clone();
+        let deadline_gate = Arc::new(Mutex::new(Gate::default()));
+        let deadline_gate_fut = deadline_gate.clone();
+        let deadline = poll_fn(move |cx| {
+            let mut gate = deadline_gate_fut.lock().unwrap();
+            if gate.open {
+                Poll::Ready(())
+            } else {
+                gate.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        });
+
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut accept = std::pin::pin!(handshake_until(transport, deadline));
+        assert!(accept.as_mut().poll(&mut cx).is_pending());
+        assert!(closed_with.lock().unwrap().is_empty());
+
+        deadline_gate.lock().unwrap().release();
+        assert!(signal.fired());
+        assert!(matches!(
+            accept.as_mut().poll(&mut cx),
+            Poll::Ready(Err(StreamError::ConnectionError(ConnectionError::Local {
+                error: LocalError::Application {
+                    code: Code::H3_SETTINGS_ERROR,
+                    ..
+                },
+            })))
+        ));
+        assert_eq!(
+            closed_with.lock().unwrap().first(),
+            Some(&(
+                Code::H3_SETTINGS_ERROR,
+                Bytes::from_static(b"timed out waiting for client SETTINGS"),
+            ))
+        );
+    }
+
+    // 2. Zero-duration timeout via `accept_with_timeout(..., Some(Duration::ZERO))`.
+    {
+        let transport = MockConnection::default();
+        let closed_with = transport.closed_with.clone();
+        let result = ready(handshake_with_timeout(transport, Some(Duration::ZERO)));
+        assert!(matches!(
+            result,
+            Err(StreamError::ConnectionError(ConnectionError::Local {
+                error: LocalError::Application {
+                    code: Code::H3_SETTINGS_ERROR,
+                    ..
+                },
+            }))
+        ));
+        assert_eq!(
+            closed_with.lock().unwrap().first(),
+            Some(&(
+                Code::H3_SETTINGS_ERROR,
+                Bytes::from_static(b"timed out waiting for client SETTINGS"),
+            ))
+        );
+    }
+
+    // 3. Wall-clock timer via `accept_with_timeout(..., Some(Duration::from_millis(40)))`.
+    {
+        let transport = MockConnection::default();
+        let closed_with = transport.closed_with.clone();
+        let result = block_on_thread(handshake_with_timeout(
+            transport,
+            Some(Duration::from_millis(40)),
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::ConnectionError(ConnectionError::Local {
+                error: LocalError::Application {
+                    code: Code::H3_SETTINGS_ERROR,
+                    ..
+                },
+            }))
+        ));
+        assert_eq!(
+            closed_with.lock().unwrap().first(),
+            Some(&(
+                Code::H3_SETTINGS_ERROR,
+                Bytes::from_static(b"timed out waiting for client SETTINGS"),
+            ))
+        );
+    }
+}
+
+#[test]
+fn delayed_settings_before_deadline_establish_session_and_post_accept_streams_outlive_deadline() {
+    let transport = MockConnection::default();
+    let incoming = transport.incoming.clone();
+    let closed_with = transport.closed_with.clone();
+
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    let session = {
+        let mut accept = std::pin::pin!(handshake_with_timeout(
+            transport,
+            Some(Duration::from_millis(50)),
+        ));
+        assert!(accept.as_mut().poll(&mut cx).is_pending());
+
+        // Deliver valid SETTINGS before the 50ms establishment timeout fires.
+        incoming
+            .lock()
+            .unwrap()
+            .deliver(settings_stream(true, true));
+        assert!(signal.fired());
+        let Poll::Ready(Ok(session)) = accept.as_mut().poll(&mut cx) else {
+            panic!("expected WebTransportSession::accept_with_timeout to succeed");
+        };
+        session
+    };
+
+    // Wait well past the original 50ms establishment deadline and confirm the
+    // established session remains open and handles streams and capsules normally.
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(closed_with.lock().unwrap().is_empty());
+
+    let mut uni_fut = std::pin::pin!(session.incoming().accept_uni());
+    assert!(uni_fut.as_mut().poll(&mut cx).is_pending());
+    let mut uni_header: WriteBuf<&'static [u8]> =
+        UniStreamHeader::WebTransportUni(session.session_id()).into();
+    incoming.lock().unwrap().deliver(MockStream::new(
+        6,
+        Some(Bytes::from(
+            [
+                uni_header.copy_to_bytes(uni_header.remaining()).as_ref(),
+                b"after-deadline",
+            ]
+            .concat(),
+        )),
+    ));
+    let Poll::Ready(Ok(Some((sid, mut uni_recv)))) = uni_fut.as_mut().poll(&mut cx) else {
+        panic!("expected unidirectional WebTransport stream after establishment deadline");
+    };
+    assert_eq!(sid, session.session_id());
+    let chunk = ready(poll_fn(|cx| quic::RecvStream::poll_data(&mut uni_recv, cx)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&chunk[..], b"after-deadline");
+
+    let mut bi_header: WriteBuf<&'static [u8]> =
+        BidiStreamHeader::WebTransportBidi(session.session_id()).into();
+    session
+        .incoming()
+        .conn
+        .lock()
+        .unwrap()
+        .inner
+        .conn
+        .inner
+        .input
+        .push_back(MockStream::new(
+            4,
+            Some(bi_header.copy_to_bytes(bi_header.remaining())),
+        ));
+    let Some(AcceptedBi::BidiStream(bi_sid, _)) = ready(session.incoming().accept_bi()).unwrap()
+    else {
+        panic!("expected bidirectional WebTransport stream after establishment deadline");
+    };
+    assert_eq!(bi_sid, session.session_id());
+    assert!(ready(session.drain_session()).is_ok());
+}
+
+#[test]
+fn accept_deadline_aborts_connect_stream_when_sending_acceptance_response_stalls() {
+    let mut transport = configured_transport();
+    let closed_with = transport.closed_with.clone();
+    let send_gate = Arc::new(Mutex::new(SendGate {
+        blocked: true,
+        ..Default::default()
+    }));
+    let stop_sending_log: StopSendingLog = Arc::default();
+    let mut request = http_stream(0, true);
+    request.gate = Some(transport.control.clone());
+    request.send_gate = Some(send_gate.clone());
+    request.stop_sending_codes = Some(stop_sending_log.clone());
+    transport.input.push_front(request);
+
+    let deadline_gate = Arc::new(Mutex::new(Gate::default()));
+    let deadline_gate_fut = deadline_gate.clone();
+    let deadline = poll_fn(move |cx| {
+        let mut gate = deadline_gate_fut.lock().unwrap();
+        if gate.open {
+            Poll::Ready(())
+        } else {
+            gate.waiter = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    });
+
+    let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+    let resolver = ready(conn.accept()).unwrap().unwrap();
+    let (req, stream) = ready(resolver.resolve_request()).unwrap();
+    let upgrade = ConnectRequest::from_request(&req).unwrap();
+
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut accept = std::pin::pin!(WebTransportSession::accept_until(
+        upgrade, stream, conn, deadline,
+    ));
+    assert!(
+        accept.as_mut().poll(&mut cx).is_pending(),
+        "accept_until should pend when 200 OK send_response is blocked on flow control"
+    );
+    assert!(send_gate.lock().unwrap().waiter.is_some());
+    assert!(closed_with.lock().unwrap().is_empty());
+
+    deadline_gate.lock().unwrap().release();
+    assert!(signal.fired());
+    assert!(matches!(
+        accept.as_mut().poll(&mut cx),
+        Poll::Ready(Err(StreamError::StreamError {
+            code: Code::H3_REQUEST_CANCELLED,
+            ..
+        }))
+    ));
+    assert_eq!(
+        send_gate.lock().unwrap().reset_code,
+        Some(Code::H3_REQUEST_CANCELLED.value()),
+        "stalled acceptance timeout must reset the CONNECT send stream"
+    );
+    assert_eq!(
+        stop_sending_log.lock().unwrap().as_slice(),
+        &[(0, Code::H3_REQUEST_CANCELLED.value())],
+        "stalled acceptance timeout must stop the CONNECT receive stream"
+    );
+    assert!(
+        !closed_with
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(code, _)| *code == Code::H3_SETTINGS_ERROR),
+        "valid peer SETTINGS must not trigger H3_SETTINGS_ERROR when only the CONNECT stream stalled"
+    );
+}
+
+#[test]
+fn dropping_accept_while_awaiting_settings_releases_resources_and_wakers_cleanly() {
+    let signal = Arc::new(Signal::default());
+    {
+        let transport = MockConnection::default();
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut accept = std::pin::pin!(handshake_with_timeout(
+            transport,
+            Some(Duration::from_millis(40)),
+        ));
+        assert!(accept.as_mut().poll(&mut cx).is_pending());
+        assert!(Arc::strong_count(&signal) >= 2);
+    }
+
+    // Wait past the cancelled timer's 40ms expiration so any background timer
+    // entry finishes clearing and verify no waker reference remains leaked.
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        Arc::strong_count(&signal),
+        1,
+        "cancelled accept_with_timeout must release all cloned task wakers"
+    );
+    assert!(
+        !signal.fired(),
+        "cancelled accept_with_timeout timer must not wake a dropped task"
+    );
+}
+
+#[test]
+fn ordinary_http3_requests_do_not_wait_for_peer_settings() {
+    let mut post_headers = Vec::new();
+    let header = h3::proto::headers::Header::request(
+        Method::POST,
+        "https://example.org/upload".parse().unwrap(),
+        http::HeaderMap::new(),
+        http::Extensions::new(),
+    )
+    .unwrap();
+    h3::qpack::encode_stateless(&mut post_headers, header).unwrap();
+    let mut post_wire = BytesMut::new();
+    let mut hdr_frame: WriteBuf<&'static [u8]> = Frame::Headers(post_headers.into()).into();
+    post_wire.extend_from_slice(&hdr_frame.copy_to_bytes(hdr_frame.remaining()));
+    let mut data_frame: WriteBuf<Bytes> = Frame::Data(Bytes::from_static(b"payload")).into();
+    post_wire.extend_from_slice(&data_frame.copy_to_bytes(data_frame.remaining()));
+
+    let mut transport = MockConnection::default();
+    let get_send = Arc::new(Mutex::new(SendGate::default()));
+    let post_send = Arc::new(Mutex::new(SendGate::default()));
+    let mut get_stream = http_stream(0, false);
+    get_stream.send_gate = Some(get_send.clone());
+    let mut post_stream = MockStream::new(4, Some(post_wire.freeze()));
+    post_stream.send_gate = Some(post_send.clone());
+    transport.input.extend([get_stream, post_stream]);
+
+    // Peer never sends an HTTP/3 control stream or SETTINGS frame.
+    let mut conn = ready(server_builder(16).send_grease(false).build(transport)).unwrap();
+    assert!(matches!(conn.settings(), Cow::Owned(_)));
+
+    // GET resolves and responds immediately without waiting for SETTINGS.
+    let get_resolver = ready(conn.accept()).unwrap().unwrap();
+    let (get_req, mut get_resp) = ready(get_resolver.resolve_request()).unwrap();
+    assert_eq!(get_req.method(), Method::GET);
+    ready(get_resp.send_response(Response::builder().status(StatusCode::OK).body(()).unwrap()))
+        .unwrap();
+    ready(get_resp.finish()).unwrap();
+    assert!(get_send.lock().unwrap().finished);
+
+    // POST resolves, reads body, and responds immediately without waiting for SETTINGS.
+    let post_resolver = ready(conn.accept()).unwrap().unwrap();
+    let (post_req, mut post_resp) = ready(post_resolver.resolve_request()).unwrap();
+    assert_eq!(post_req.method(), Method::POST);
+    let mut body = ready(post_resp.recv_data()).unwrap().unwrap();
+    assert_eq!(body.copy_to_bytes(body.remaining()), &b"payload"[..]);
+    assert!(ready(post_resp.recv_data()).unwrap().is_none());
+    ready(
+        post_resp.send_response(
+            Response::builder()
+                .status(StatusCode::CREATED)
+                .body(())
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    ready(post_resp.send_data(Bytes::from_static(b"ack"))).unwrap();
+    ready(post_resp.finish()).unwrap();
+    assert!(post_send.lock().unwrap().finished);
 }

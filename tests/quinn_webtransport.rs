@@ -851,3 +851,309 @@ async fn stalled_zero_byte_uni_streams_expire_without_blocking_settings_over_qui
     .await
     .expect("stalled uni header timeout test over quinn hung");
 }
+
+#[tokio::test]
+async fn accept_with_timeout_closes_connection_with_h3_settings_error_when_peer_omits_settings() {
+    use salvo_http3::error::{ConnectionError, LocalError};
+
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+        let mut conn = server_builder(8)
+            .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        // Client sends WebTransport extended CONNECT without ever opening the
+        // HTTP/3 control stream or sending SETTINGS.
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Protocol::WEB_TRANSPORT);
+        let headers = Header::request(
+            Method::CONNECT,
+            "https://localhost/session".parse().unwrap(),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        let mut wire = Vec::new();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut request, _response) = peer.open_bi().await.unwrap();
+        request.write_all(&wire).await.unwrap();
+
+        let resolver = conn.accept().await.unwrap().unwrap();
+        let (head, stream) = resolver.resolve_request().await.unwrap();
+        let upgrade = ConnectRequest::from_request(&head).unwrap();
+
+        let err = match WebTransportSession::accept_with_timeout(
+            upgrade,
+            stream,
+            conn,
+            Some(Duration::from_millis(80)),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected accept_with_timeout to fail when peer omits SETTINGS"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                StreamError::ConnectionError(ConnectionError::Local {
+                    error: LocalError::Application {
+                        code: Code::H3_SETTINGS_ERROR,
+                        ..
+                    },
+                })
+            ),
+            "unexpected accept_with_timeout error: {err:?}"
+        );
+
+        // Peer must observe a clean QUIC APPLICATION_CLOSE carrying H3_SETTINGS_ERROR.
+        let peer_close = peer.closed().await;
+        match peer_close {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(u64::from(close.error_code), Code::H3_SETTINGS_ERROR.value());
+                assert_eq!(
+                    close.reason,
+                    Bytes::from_static(b"timed out waiting for client SETTINGS")
+                );
+            }
+            other => panic!("expected ApplicationClosed(H3_SETTINGS_ERROR), got {other:?}"),
+        }
+    })
+    .await
+    .expect("missing SETTINGS timeout test over quinn hung");
+}
+
+#[tokio::test]
+async fn accept_with_timeout_establishes_after_delayed_settings_and_traffic_continues_past_deadline()
+ {
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+        let mut conn = server_builder(8)
+            .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        // Client sends CONNECT first, before opening its control stream.
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Protocol::WEB_TRANSPORT);
+        let headers = Header::request(
+            Method::CONNECT,
+            "https://localhost/session".parse().unwrap(),
+            http::HeaderMap::new(),
+            extensions,
+        )
+        .unwrap();
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, headers).unwrap();
+        let mut wire = Vec::new();
+        wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+        let (mut request, mut response) = peer.open_bi().await.unwrap();
+        request.write_all(&wire).await.unwrap();
+
+        let resolver = conn.accept().await.unwrap().unwrap();
+        let (head, stream) = resolver.resolve_request().await.unwrap();
+        let upgrade = ConnectRequest::from_request(&head).unwrap();
+
+        let delayed_settings = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut settings = Settings::default();
+            for id in [
+                SettingId::ENABLE_CONNECT_PROTOCOL,
+                SettingId::H3_DATAGRAM,
+                SettingId::ENABLE_WEBTRANSPORT,
+                SettingId::WEBTRANSPORT_MAX_SESSIONS,
+            ] {
+                settings.insert(id, 1).unwrap();
+            }
+            let mut ctrl_wire = vec![0];
+            ctrl_wire.put(WriteBuf::<Bytes>::from(Frame::Settings(settings)));
+            let mut control = peer.open_uni().await.unwrap();
+            control.write_all(&ctrl_wire).await.unwrap();
+            control
+        };
+
+        let (session_res, _control) = tokio::join!(
+            WebTransportSession::accept_with_timeout(
+                upgrade,
+                stream,
+                conn,
+                Some(Duration::from_millis(400)),
+            ),
+            delayed_settings,
+        );
+        let session = session_res.expect("delayed SETTINGS within deadline should succeed");
+
+        // Read the 200 OK response on the CONNECT stream.
+        assert_eq!(varint(&mut response).await, 1);
+        let hdr_len = varint(&mut response).await as usize;
+        let mut hdr_buf = vec![0; hdr_len];
+        response.read_exact(&mut hdr_buf).await.unwrap();
+        let decoded = qpack::decode_stateless(&mut hdr_buf.as_slice(), 4096).unwrap();
+        assert_eq!(
+            Header::try_from(decoded.fields)
+                .unwrap()
+                .into_response_parts()
+                .unwrap()
+                .0,
+            StatusCode::OK
+        );
+
+        // Sleep past the original 400ms establishment deadline, then exercise
+        // bidirectional streams, unidirectional streams, and datagrams.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        let (mut bi_send, mut bi_recv) = peer.open_bi().await.unwrap();
+        bi_send.write_all(b"\x40\x41\x00ping").await.unwrap();
+        bi_send.finish().unwrap();
+        let Some(AcceptedBi::BidiStream(id, mut srv_bi)) =
+            session.incoming().accept_bi().await.unwrap()
+        else {
+            panic!("expected WebTransport bidi stream after establishment deadline");
+        };
+        assert_eq!(id, session.session_id());
+        let mut data = Vec::new();
+        srv_bi.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"ping");
+        srv_bi.write_all(b"pong").await.unwrap();
+        srv_bi.shutdown().await.unwrap();
+        assert_eq!(bi_recv.read_to_end(16).await.unwrap(), b"pong");
+
+        let mut uni_send = peer.open_uni().await.unwrap();
+        uni_send.write_all(b"\x40\x54\x00uni-ok").await.unwrap();
+        uni_send.finish().unwrap();
+        let (uni_sid, mut srv_uni) = session.incoming().accept_uni().await.unwrap().unwrap();
+        assert_eq!(uni_sid, session.session_id());
+        let mut uni_data = Vec::new();
+        srv_uni.read_to_end(&mut uni_data).await.unwrap();
+        assert_eq!(uni_data, b"uni-ok");
+
+        let mut dgram_reader = session.datagram_reader();
+        peer.send_datagram(Bytes::from_static(b"\x00dgram-in"))
+            .unwrap();
+        let dgram = dgram_reader.read_datagram().await.unwrap();
+        assert_eq!(dgram.into_payload(), &b"dgram-in"[..]);
+        session
+            .datagram_sender()
+            .send_datagram(Bytes::from_static(b"dgram-out"))
+            .unwrap();
+        assert_eq!(peer.read_datagram().await.unwrap(), &b"\x00dgram-out"[..]);
+
+        request.finish().unwrap();
+        assert_eq!(session.closed().await, SessionClose::EndOfStream);
+    })
+    .await
+    .expect("delayed SETTINGS session longevity test over quinn hung");
+}
+
+#[tokio::test]
+async fn ordinary_http3_requests_succeed_without_peer_settings_over_quinn() {
+    timeout(Duration::from_secs(10), async {
+        let (server, client) = endpoints();
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (connected, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let peer = connected.unwrap();
+        let mut conn = server_builder(8)
+            .send_grease(false)
+            .build::<_, Bytes>(h3_quinn::Connection::new(accepted.unwrap()))
+            .await
+            .unwrap();
+
+        // Client sends GET and POST without opening a control stream or sending SETTINGS.
+        for (method, path, req_body, resp_body) in [
+            (
+                Method::GET,
+                "https://localhost/ping",
+                &b""[..],
+                &b"pong"[..],
+            ),
+            (
+                Method::POST,
+                "https://localhost/echo",
+                &b"hello-h3"[..],
+                &b"hello-h3"[..],
+            ),
+        ] {
+            let headers = Header::request(
+                method,
+                path.parse().unwrap(),
+                http::HeaderMap::new(),
+                http::Extensions::new(),
+            )
+            .unwrap();
+            let mut block = Vec::new();
+            qpack::encode_stateless(&mut block, headers).unwrap();
+            let mut wire = Vec::new();
+            wire.put(WriteBuf::<Bytes>::from(Frame::Headers(block.into())));
+            if !req_body.is_empty() {
+                wire.put(WriteBuf::<Bytes>::from(Frame::Data(
+                    Bytes::copy_from_slice(req_body),
+                )));
+            }
+            let (mut req_tx, mut resp_rx) = peer.open_bi().await.unwrap();
+            req_tx.write_all(&wire).await.unwrap();
+            req_tx.finish().unwrap();
+
+            let resolver = conn.accept().await.unwrap().unwrap();
+            let (_req_head, mut stream) = resolver.resolve_request().await.unwrap();
+            let mut received = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            }
+            assert_eq!(received, req_body);
+
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream
+                .send_data(Bytes::copy_from_slice(resp_body))
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+
+            assert_eq!(varint(&mut resp_rx).await, 1); // HEADERS
+            let hdr_len = varint(&mut resp_rx).await as usize;
+            let mut hdr_buf = vec![0; hdr_len];
+            resp_rx.read_exact(&mut hdr_buf).await.unwrap();
+            let decoded = qpack::decode_stateless(&mut hdr_buf.as_slice(), 4096).unwrap();
+            assert_eq!(
+                Header::try_from(decoded.fields)
+                    .unwrap()
+                    .into_response_parts()
+                    .unwrap()
+                    .0,
+                StatusCode::OK
+            );
+            assert_eq!(varint(&mut resp_rx).await, 0); // DATA
+            let data_len = varint(&mut resp_rx).await as usize;
+            let mut data_buf = vec![0; data_len];
+            resp_rx.read_exact(&mut data_buf).await.unwrap();
+            assert_eq!(data_buf, resp_body);
+        }
+    })
+    .await
+    .expect("ordinary HTTP/3 without SETTINGS test over quinn hung");
+}

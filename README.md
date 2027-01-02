@@ -35,13 +35,18 @@ Validate each upgrade while you still own the request and can route ordinary
 HTTP requests separately.
 
 If the request arrives before the peer's SETTINGS, acceptance waits for
-them while driving the HTTP/3 control stream. Apply your runtime's handshake
-timeout to the acceptance future. Once connected, separate tasks may wait
-for unidirectional and bidirectional streams or open streams concurrently.
+them while driving the HTTP/3 control stream. Pass an establishment timeout to
+`WebTransportSession::accept_with_timeout` (or a custom deadline future to
+`WebTransportSession::accept_until`) so a peer that withholds `SETTINGS` is
+closed with `H3_SETTINGS_ERROR` rather than stalling the task. Once connected,
+separate tasks may wait for unidirectional and bidirectional streams or open
+streams concurrently.
 
 The following helper uses the Quinn adapter, `bytes` 1 and `http` 1.
 
 ```rust
+use std::time::Duration;
+
 use bytes::Bytes;
 use salvo_http3::{
     error::StreamError, quinn, server,
@@ -60,7 +65,13 @@ async fn accept_session(
     connection: server::Connection<quinn::Connection, Bytes>,
 ) -> Result<WebTransportSession<quinn::Connection, Bytes>, StreamError> {
     let upgrade = ConnectRequest::from_request(&request)?;
-    WebTransportSession::accept(upgrade, stream, connection).await
+    WebTransportSession::accept_with_timeout(
+        upgrade,
+        stream,
+        connection,
+        Some(Duration::from_secs(10)),
+    )
+    .await
 }
 ```
 
